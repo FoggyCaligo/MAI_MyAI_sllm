@@ -1,6 +1,8 @@
 use super::*;
+use futures_util::stream;
 use mai_runtime::supervisor::RamProbe;
 use rusqlite::Connection;
+use std::convert::Infallible;
 use tokio::sync::{Notify, Semaphore};
 
 struct FixedRam;
@@ -15,25 +17,55 @@ struct FakeModel {
     calls: Mutex<Vec<Value>>,
     fact_response: String,
     script: Mutex<std::collections::VecDeque<Value>>,
+    stream: Mutex<Option<ControlledStream>>,
+}
+struct ControlledStream {
+    prefix: String,
+    tail: String,
+    release: Arc<Semaphore>,
 }
 async fn models() -> Json<Value> {
     Json(json!({"data":[{"id":"test","status":{"value":"loaded"}}]}))
 }
-async fn chat(State(state): State<Arc<FakeModel>>, Json(body): Json<Value>) -> Json<Value> {
+async fn chat(
+    State(state): State<Arc<FakeModel>>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
     state.calls.lock().await.push(body.clone());
+    if body.get("response_format").is_none() {
+        let control = state.stream.lock().await.take();
+        if let Some(control) = control {
+            let pieces = stream::unfold((0, control), |(stage, control)| async move {
+                let text = match stage {
+                    0 => control.prefix.clone(),
+                    1 => {
+                        control.release.acquire().await.unwrap().forget();
+                        control.tail.clone()
+                    }
+                    _ => return None,
+                };
+                Some((Ok::<_, Infallible>(text), (stage + 1, control)))
+            });
+            return (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(pieces),
+            )
+                .into_response();
+        }
+    }
     let content = if body.get("response_format").is_some() {
         state.entered.notify_one();
         state.release.acquire().await.unwrap().forget();
         state.fact_response.clone()
     } else {
         if let Some(response) = state.script.lock().await.pop_front() {
-            return Json(response);
+            return Json(response).into_response();
         }
         "answer ready".into()
     };
     Json(
         json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":content}}]}),
-    )
+    ).into_response()
 }
 fn config() -> Config {
     Config {
@@ -109,6 +141,7 @@ async fn fixture_with_recall(
         calls: Mutex::new(vec![]),
         fact_response: fact_response.into(),
         script: Mutex::new(std::collections::VecDeque::new()),
+        stream: Mutex::new(None),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = format!("http://{}", listener.local_addr().unwrap());
@@ -346,7 +379,8 @@ async fn explicit_recall_updates_next_model_request_and_new_turn_starts_empty() 
         tool_response("memory_search", json!({"query":"계획"})),
     ]);
     let id = submit(&app).await;
-    wait_for(&app, &id, false).await;
+    let result = wait_for(&app, &id, false).await;
+    assert_eq!(result["response"]["tools"].as_array().unwrap().len(), 2);
     {
         let calls = fake.calls.lock().await;
         assert_eq!(calls.len(), 3);
@@ -432,5 +466,144 @@ async fn automatic_recall_failure_is_visible_and_does_not_call_model_or_write() 
         .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 0);
+    server.abort();
+}
+
+fn stream_frame(delta: Value, finish: Value) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+    )
+}
+fn authenticated_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer auth".parse().unwrap());
+    headers
+}
+async fn live_snapshot(app: &App, id: &str) -> Value {
+    let (status, Json(body)) =
+        get_job(State(app.clone()), Path(id.into()), authenticated_headers()).await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+async fn wait_for_live_thinking(app: &App, id: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = live_snapshot(app, id).await;
+            if snapshot["thinking"].is_string() {
+                return snapshot;
+            }
+            assert_ne!(snapshot["status"], "failed", "{snapshot}");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn job_api_exposes_live_thinking_without_publishing_a_provisional_answer() {
+    let (_dir, app, fake, server) = fixture(false, r#"{"facts":[]}"#).await;
+    let release = Arc::new(Semaphore::new(0));
+    *fake.stream.lock().await = Some(ControlledStream {
+        prefix: stream_frame(
+            json!({"reasoning_content":"생성 중","content":"아직 임시 답변"}),
+            Value::Null,
+        ),
+        tail: stream_frame(json!({"content":". 완성"}), json!("stop")) + "data: [DONE]\n\n",
+        release: release.clone(),
+    });
+    let id = submit(&app).await;
+    let snapshot = wait_for_live_thinking(&app, &id).await;
+    assert_eq!(snapshot["status"], "running");
+    assert_eq!(snapshot["thinking"], "생성 중");
+    assert!(snapshot["response"].is_null());
+    assert_eq!(snapshot["stream_progress"]["complete"], false);
+    assert_eq!(snapshot["stream_progress"]["round"], 1);
+    assert!(app
+        .data
+        .lock()
+        .await
+        .history
+        .values()
+        .flatten()
+        .all(|m| m["role"] != "assistant"));
+    let (status, _) = get_job(State(app.clone()), Path(id.clone()), HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    release.add_permits(1);
+    let completed = wait_for(&app, &id, false).await;
+    assert_eq!(completed["response"]["answer"], "아직 임시 답변. 완성");
+    assert_eq!(completed["stream_progress"]["complete"], true);
+    assert_eq!(fake.calls.lock().await[0]["stream"], true);
+    server.abort();
+}
+#[tokio::test]
+async fn incomplete_stream_does_not_write_memory_or_complete_an_answer() {
+    let (_dir, app, fake, server) = fixture(true, r#"{"facts":["must not store"]}"#).await;
+    let release = Arc::new(Semaphore::new(1));
+    *fake.stream.lock().await = Some(ControlledStream {
+        prefix: stream_frame(
+            json!({"reasoning_content":"partial thought","content":"partial answer"}),
+            Value::Null,
+        ),
+        tail: stream_frame(json!({}), json!("stop")), // Missing [DONE].
+        release,
+    });
+    let id = submit(&app).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = live_snapshot(&app, &id).await;
+            if snapshot["status"] == "failed" {
+                return snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result["response"].is_null());
+    assert!(result["memory_update"].is_null());
+    assert_eq!(result["thinking"], "partial thought");
+    assert_eq!(result["stream_progress"]["complete"], false);
+    assert!(result["error"].as_str().unwrap().contains("missing [DONE]"));
+    assert_eq!(fake.calls.lock().await.len(), 1); // No extraction request.
+    let count: i64 = Connection::open(app.config.memory_db.as_ref().unwrap())
+        .unwrap()
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    server.abort();
+}
+#[tokio::test]
+async fn job_cancellation_stops_an_open_stream_without_memory_postprocessing() {
+    let (_dir, app, fake, server) = fixture(true, r#"{"facts":[]}"#).await;
+    *fake.stream.lock().await = Some(ControlledStream {
+        prefix: stream_frame(json!({"reasoning_content":"working"}), Value::Null),
+        tail: stream_frame(json!({"content":"late answer"}), json!("stop")) + "data: [DONE]\n\n",
+        release: Arc::new(Semaphore::new(0)),
+    });
+    let id = submit(&app).await;
+    wait_for_live_thinking(&app, &id).await;
+    let (status, _) = cancel_job(
+        State(app.clone()),
+        Path(id.clone()),
+        authenticated_headers(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value = live_snapshot(&app, &id).await;
+            if value["status"] == "cancelled" {
+                return value;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result["response"].is_null());
+    assert!(result["memory_update"].is_null());
+    assert_eq!(result["stream_progress"]["complete"], false);
+    assert_eq!(fake.calls.lock().await.len(), 1);
     server.abort();
 }

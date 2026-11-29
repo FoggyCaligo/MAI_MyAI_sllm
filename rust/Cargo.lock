@@ -792,6 +792,7 @@ name = "mai-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "mai-runtime",
  "reqwest",
  "rusqlite",

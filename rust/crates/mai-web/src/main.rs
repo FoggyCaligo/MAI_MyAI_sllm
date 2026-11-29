@@ -20,6 +20,7 @@ use mai_runtime::{
     native_memory::{register_memory_session, MemorySession, NativeMemory},
     native_memory_write::FactWriter,
     native_tools::register_basics,
+    stream_completion::StreamProgress,
     supervisor::{ModelSupervisor, PhysicalRam, Policy},
     terminal_sessions::{register_terminal_sessions, TerminalSessions},
     workspace_route::{register_switch, route_tool, WorkspaceRoute},
@@ -36,7 +37,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
@@ -110,15 +111,48 @@ struct Job {
     error: Option<String>,
     tools: Vec<Value>,
     round: Option<usize>,
+    thinking: Option<String>,
+    stream_progress: Option<Value>,
     memory_update: Option<Value>,
     cancel: CancellationToken,
 }
 impl Job {
+    fn apply_event(&mut self, event: Event) {
+        match event {
+            Event::Round { number, .. } => {
+                if number > self.round.unwrap_or(0) {
+                    self.round = Some(number);
+                    self.thinking = None;
+                    self.stream_progress = None;
+                }
+            }
+            Event::Tool { name, ok, result } => self.tools.push(json!({
+                "name":name,"arguments":{},"ok":ok,
+                "error_type":if ok {Value::Null}else{json!("ToolError")},
+                "result":result.to_string(),
+            })),
+            _ => {}
+        }
+        self.updated = now();
+    }
+    fn apply_stream(&mut self, progress: &StreamProgress) {
+        if progress.round == 0 || progress.round < self.round.unwrap_or(0) {
+            return;
+        }
+        self.round = Some(progress.round);
+        self.thinking = if progress.thinking.is_empty() {
+            None
+        } else {
+            Some(progress.thinking.clone())
+        };
+        self.stream_progress = Some(progress.ui_snapshot());
+        self.updated = now();
+    }
     fn snapshot(&self, id: &str) -> Value {
         json!({
             "job_id":id,"status":self.status,"created_at":self.created,"updated_at":self.updated,
             "response":self.response,"error":self.error,"tools":self.tools,
-            "model_round":self.round,"thinking":null,"stream_progress":null,
+            "model_round":self.round,"thinking":self.thinking,"stream_progress":self.stream_progress,
             "memory_update":self.memory_update,
             "verification_rejections":[]
         })
@@ -575,6 +609,8 @@ async fn submit_job(
                 error: None,
                 tools: vec![],
                 round: None,
+                thinking: None,
+                stream_progress: None,
                 memory_update: None,
                 cancel: cancel.clone(),
             },
@@ -701,6 +737,7 @@ async fn run_job(request: RunJob) {
         max_output_tokens: 32768,
     };
     let (tx, mut rx) = mpsc::channel(128);
+    let (progress_tx, mut progress_rx) = watch::channel(StreamProgress::default());
     let memory_model = config.clone();
     let aside_browser = app
         .config
@@ -711,7 +748,7 @@ async fn run_job(request: RunJob) {
     let outcome = {
         let task = async {
             let _model_guard = app.supervisor.acquire(&selected, &cancel).await?;
-            let mut model = LlamaCpp::new(config).map_err(|err| err.to_string())?;
+            let mut model = LlamaCpp::new(config)?.with_streaming(progress_tx)?;
             let mut tools = Registry::new();
             register_basics(&mut tools)?;
             if let Some(browser) = &aside_browser {
@@ -772,6 +809,7 @@ async fn run_job(request: RunJob) {
                 .map_err(|err| format!("{err:?}"))
         };
         tokio::pin!(task);
+        let mut progress_open = true;
         let outcome = loop {
             tokio::select! {
                 result=&mut task=>{
@@ -781,21 +819,26 @@ async fn run_job(request: RunJob) {
                     if let Some(event)=event {
                         let mut data=app.data.lock().await;
                         if let Some(job)=data.jobs.get_mut(&id) {
-                            match event {
-                                Event::Round{number,..}=>job.round=Some(number),
-                                Event::Tool{name,ok,result}=>job.tools.push(json!({
-                                    "name":name,"arguments":{},"ok":ok,
-                                    "error_type":if ok {Value::Null}else{json!("ToolError")},
-                                    "result":result.to_string(),
-                                })),
-                                _=>{}
-                            }
-                            job.updated=now();
+                            job.apply_event(event);
                         }
                     }
                 }
+                changed=progress_rx.changed(), if progress_open=>{
+                    if changed.is_ok() {
+                        let progress = progress_rx.borrow_and_update().clone();
+                        if let Some(job)=app.data.lock().await.jobs.get_mut(&id) { job.apply_stream(&progress); }
+                    } else { progress_open=false; }
+                }
             }
         };
+        // A ready model result can win the select before final queued events.
+        // Drain reliable tool events and the latest coalesced stream snapshot.
+        if let Some(job) = app.data.lock().await.jobs.get_mut(&id) {
+            while let Ok(event) = rx.try_recv() {
+                job.apply_event(event);
+            }
+            job.apply_stream(&progress_rx.borrow());
+        }
         outcome
     };
     // Close this run's Aside MCP process, preserving the user's browser/tabs.

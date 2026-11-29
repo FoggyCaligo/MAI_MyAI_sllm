@@ -1,14 +1,17 @@
 //! OpenAI-compatible llama.cpp chat adapter.
 //! Deliberately uses the existing llama.cpp HTTP process, not libllama FFI.
 //! The selected model MUST be loaded by the future ModelSupervisor first.
-//! Non-streaming initial integration; token streaming comes later.
+//! Incremental SSE is enabled by attaching a bounded progress observer.
 use crate::{
-    native_memory::MemorySession, working_memory::TEMPORAL_PRECEDENCE, BoxFuture, Call, Message,
-    Model, ModelStep, Role, ToolSchema,
+    native_memory::MemorySession,
+    stream_completion::{Completion, SseDecoder, StreamProgress, MAX_RESPONSE_BYTES},
+    working_memory::TEMPORAL_PRECEDENCE,
+    BoxFuture, Call, Message, Model, ModelStep, Role, ToolSchema,
 };
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
 pub struct LlamaConfig {
@@ -26,6 +29,8 @@ pub struct LlamaCpp {
     pending: Vec<(String, String)>,
     turn_index: u64,
     memory: Option<MemorySession>,
+    progress: Option<watch::Sender<StreamProgress>>,
+    inference_round: usize,
 }
 
 impl LlamaCpp {
@@ -56,6 +61,8 @@ impl LlamaCpp {
             pending: vec![],
             turn_index: 0,
             memory: None,
+            progress: None,
+            inference_round: 0,
         })
     }
 
@@ -69,8 +76,18 @@ impl LlamaCpp {
         Ok(self)
     }
 
-    async fn send(&self, body: &Value) -> Result<Value, String> {
-        let response = self
+    pub fn with_streaming(
+        mut self,
+        progress: watch::Sender<StreamProgress>,
+    ) -> Result<Self, String> {
+        if self.consumed != 0 {
+            return Err("attach streaming before inference".into());
+        }
+        self.progress = Some(progress);
+        Ok(self)
+    }
+    async fn post(&self, body: &Value) -> Result<reqwest::Response, String> {
+        let mut response = self
             .client
             .post(self.url.clone())
             .json(body)
@@ -79,16 +96,118 @@ impl LlamaCpp {
             .map_err(|e| format!("llama.cpp HTTP request: {e}"))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("llama.cpp HTTP {status}, error body read: {e}"))?
+            {
+                bytes.extend_from_slice(&chunk[..chunk.len().min(4096 - bytes.len())]);
+                if bytes.len() >= 4096 {
+                    break;
+                }
+            }
             return Err(format!(
                 "llama.cpp HTTP {status}: {}",
-                body.chars().take(512).collect::<String>()
+                String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .take(512)
+                    .collect::<String>()
             ));
         }
-        response
-            .json()
+        Ok(response)
+    }
+    async fn json_body(mut response: reqwest::Response) -> Result<Value, String> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| format!("llama.cpp JSON response: {e}"))
+            .map_err(|e| format!("llama.cpp response read: {e}"))?
+        {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err("llama.cpp JSON response exceeds 16 MiB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|e| format!("llama.cpp JSON response: {e}"))
+    }
+    async fn send(&self, body: &Value) -> Result<Value, String> {
+        Self::json_body(self.post(body).await?).await
+    }
+    async fn streamed(
+        &self,
+        body: &Value,
+        round: usize,
+    ) -> Result<(Value, StreamProgress), String> {
+        let mut response = self.post(body).await?;
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if mime == "application/json" {
+            // Explicit compatibility with the preserved Python adapter. This is
+            // one complete JSON response, never a retry after a failed SSE request.
+            let data = Self::json_body(response).await?;
+            let progress = StreamProgress::from_json(&data, round)?;
+            return Ok((data, progress));
+        }
+        if mime != "text/event-stream" {
+            return Err(
+                "llama.cpp streaming response requires text/event-stream or application/json"
+                    .into(),
+            );
+        }
+        let mut decoder = SseDecoder::default();
+        let mut partial = Completion::default();
+        let mut bytes = 0;
+        let mut last_progress = None;
+        let mut published_visible = false;
+        let result = async {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("llama.cpp SSE read: {e}"))?
+            {
+                bytes += chunk.len();
+                if bytes > MAX_RESPONSE_BYTES {
+                    return Err("llama.cpp SSE response exceeds 16 MiB".into());
+                }
+                for data in decoder.push(&chunk)? {
+                    let consumed = partial.consume(&data);
+                    let force = consumed.is_err()
+                        || partial.done
+                        || (!published_visible && partial.has_visible_output());
+                    if force
+                        || last_progress
+                            .is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(150))
+                    {
+                        if let Some(channel) = &self.progress {
+                            channel.send_replace(partial.progress(round));
+                        }
+                        last_progress = Some(Instant::now());
+                        published_visible = partial.has_visible_output();
+                    }
+                    consumed?;
+                }
+                if partial.done {
+                    return Ok((partial.response()?, partial.progress(round)));
+                }
+            }
+            Err("llama.cpp stream did not complete: missing [DONE]".into())
+        }
+        .await;
+        if result.is_err() {
+            if let Some(channel) = &self.progress {
+                channel.send_replace(partial.progress(round));
+            }
+        }
+        result
     }
 
     /// Independent structured judgment request; does not mutate the chat wire
@@ -186,6 +305,13 @@ impl LlamaCpp {
         available: &[ToolSchema],
     ) -> Result<ModelStep, String> {
         self.accept_history(history)?;
+        self.inference_round += 1;
+        if let Some(channel) = &self.progress {
+            channel.send_replace(StreamProgress {
+                round: self.inference_round,
+                ..StreamProgress::default()
+            });
+        }
         let tools: Vec<Value> = available
             .iter()
             .map(|tool| {
@@ -214,11 +340,26 @@ impl LlamaCpp {
             "model": self.config.model,
             "messages": messages,
             "tools": tools,
-            "stream":false,
+            "stream":self.progress.is_some(),
             "cache_prompt":true,
             "max_tokens":self.config.max_output_tokens
         });
-        let data = self.send(&body).await?;
+        let (data, mut progress) = if self.progress.is_some() {
+            let (data, progress) = self.streamed(&body, self.inference_round).await?;
+            (data, Some(progress))
+        } else {
+            (self.send(&body).await?, None)
+        };
+        let step = self.accept_completion(&data)?;
+        if let Some(update) = progress.as_mut() {
+            update.complete = true;
+            if let Some(channel) = &self.progress {
+                channel.send_replace(update.clone());
+            }
+        }
+        Ok(step)
+    }
+    fn accept_completion(&mut self, data: &Value) -> Result<ModelStep, String> {
         let choice = data
             .get("choices")
             .and_then(Value::as_array)

@@ -5,10 +5,10 @@
 ## 현재 Rust workspace
 
 - `crates/mai-runtime`: 정식 비동기 Agent Core. 지연 도구 활성화(`tool_manual`), JSON 인자 검증의 제한된 부분집합, CancellationToken, model/tool timeout, 이벤트 채널, 채팅 히스토리 입력.
-- `crates/mai-runtime/src/llamacpp.rs`: 외부 llama.cpp router의 OpenAI-compatible `/v1/chat/completions` 클라이언트. tool call ID 및 결과 대응, 잘못된 JSON·절단 응답 거부. **현재는 비스트리밍 요청**.
+- `crates/mai-runtime/src/llamacpp.rs`: 외부 llama.cpp router의 OpenAI-compatible `/v1/chat/completions` 클라이언트. tool call ID 및 결과 대응, 잘못된 JSON·절단 응답 거부. Web 채팅은 **증분 SSE 스트리밍**과 기존 UI 진행 필드를 지원한다. 완성 JSON 응답 호환 경로도 유지한다.
 - `crates/mai-web`: **127.0.0.1 로컬 전용 개발 미리보기**. 기존 UI를 읽어 제공하고 preauth login, bearer session, `/models`, `/chat/jobs`, `/chat/jobs/active`, `/chat/jobs/{id}`, `/session/{id}`의 첫 호환 경로를 제공.
 - 중복 동기식 `mai-core` crate는 제거. 초기 구현은 Git 이력에서 복구 가능.
-- MCP·Verifier·mcp_memorizer는 새 Rust 구현에 포함하지 않습니다.
+- 코어·메모리·파일·터미널은 네이티브 구현이다. MCP는 사용자가 요청한 **Aside 브라우저 연결에만** 선택적으로 사용하며, Verifier·mcp_memorizer는 포함하지 않는다.
 
 ## 테스트
 
@@ -40,9 +40,9 @@ cargo run -p mai-web
 ## 아직 지원하지 않는 동작
 
 - llama.cpp 모델 자동 다운로드와 llama.cpp 프로세스 실행/갱신은 미구현. 단일 상주/모델 선택과 RAM/VRAM 사전 검증은 Rust ModelSupervisor에 첫 구현이 있지만, 공유 게이트웨이 및 실제 GPU 검증은 아직 완료되지 않았습니다.
-- Host/Client 원격 워커, 전체 Native Tools 및 tool_manual 카탈로그, 반복 도구 실패 가드, 임시파일 및 작업별 cleanup.
-- 기존 DB의 채팅 이력, 장기기억의 전체 Working Graph/경로 병합, trial 계정, 로그인 보안 정책 전체, 업로드/이미지, 다운로드 링크, STT/TTS·음성 API, cloud model providers.
-- 전체 실시간 토큰 스트리밍·thinking 진행·API payload 동등성. 현재의 작업 진행 이벤트는 부분 호환입니다.
+- Native Tools 전체와 상세 tool_manual 카탈로그, 반복 도구 실패 가드. Host/Client 워커·임시파일 정리·중복 실행 차단은 구현했으며 실제 PC 간 장시간 검증과 Windows 프로세스 수명 관리 보완은 남아 있다.
+- 기존 DB의 채팅 이력, trial 계정, 로그인 보안 정책 전체, 업로드/이미지, 다운로드 링크, STT/TTS·음성 API, cloud model providers. Working Graph/경로 병합·자동 회상은 첫 구현을 마쳤으며 실제 설치 DB의 전체 동등성 검증은 남아 있다.
+- 실제 GGUF/브라우저에서의 스트리밍 실기 검증과 API payload 전체 동등성. SSE와 thinking 진행의 HTTP 계약은 Turn 17에서 연결했다.
 - Windows 실제 환경 통합시험 및 benchmark. Sentence_Breaker 분절·학습은 Turn 14에서 Rust로 이식했으며 실제 설치 DB를 사용한 검증은 남아 있다.
 
 이 버전의 `mai-web`은 **메모리 내 세션/채팅/작업 상태**를 유지하므로 서버를 재시작하면 해당 상태가 사라집니다. 장기기억 SQLite 접근은 명시적인 경로 설정이 필요하며 기본은 읽기 전용입니다. Turn 14의 개발용 쓰기 설정을 켜면 장기기억 후처리를 수행합니다. 프로덕션 대체 전 데이터·인증·자원 보호를 완성해야 합니다.
@@ -237,3 +237,9 @@ export MAI_RUST_MEMORY_AUTO_RECALL=1
 Aside의 별도 메모리 도구·외부 에이전트는 가져오지 않는다. 메모리·파일·터미널은 기존 네이티브 구현을 유지한다. 초기화·목록 페이지·응답 형식을 검증하고, 시간 초과/취소/절단 응답 뒤에는 결과 불명확 상태의 브라우저 동작을 자동 재실행하지 않는다.
 
 설정·모델 호출 예시·진단 명령·실기 검증 범위는 [Aside 브라우저 연결](docs/aside-browser.md)에 정리했다. 공식 CLI `1.26.1126.1735`와 초기화·도구 목록·종료를 확인했으며 로그인된 브라우저의 실제 검색·열람은 사용자 PC에서 검증해야 한다.
+
+## Turn 17 — 증분 SSE·생성 진행·완료 경합 수정 (2026-11-30)
+
+Web 채팅을 `stream=true`로 전환하고 SSE의 생각·본문·도구 호출 조각을 Rust에서 증분 조립한다. 정상 종료 사유와 `[DONE]`, 완성된 도구 인자를 검증한 뒤에만 Engine으로 전달한다. 기존 UI의 `thinking`/`stream_progress`에 최근 미리보기를 제공하며, 최종답변과 메모리는 정상 완료 후에만 반영한다. 최신 진행 스냅샷 하나와 길이 제한으로 미리보기 메모리를 제한하고, 취소·시간 초과 시 해당 HTTP 요청을 닫는다.
+
+완료 직전의 이벤트 수신 경합으로 마지막 도구 로그가 빠질 수 있던 부분도 수정했다. 로컬 전체 152개 테스트·포맷·Clippy를 통과했다. 계약·자원 상한·JSON 호환·검증 범위는 [스트리밍과 작업 진행 상태](docs/stream-progress.md)에 정리했다. 실제 GGUF·사용자 PC UI E2E와 반복 추론/도구 실패 가드 이식은 후속 작업이다.
