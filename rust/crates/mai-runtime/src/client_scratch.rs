@@ -13,6 +13,15 @@ pub struct ClientScratchGuard {
     _lock: File,
     root: PathBuf,
 }
+impl Drop for ClientScratchGuard {
+    fn drop(&mut self) {
+        // A concurrent Unix fork can briefly inherit this open-file description
+        // before exec closes CLOEXEC descriptors. Closing only the parent File
+        // can leave flock held and make an immediate worker restart fail.
+        // Explicit unlock releases our lease even while such duplicates exist.
+        let _ = FileExt::unlock(&self._lock);
+    }
+}
 impl ClientScratchGuard {
     pub fn acquire(workspace: &Workspace) -> Result<Self, String> {
         let tmp = workspace.root().join("tmp");
@@ -107,6 +116,20 @@ mod tests {
         assert!(guard.root().join("notes.txt").exists());
         assert!(guard.root().join("run-custom-long").exists());
         assert!(!guard.root().join("run-ABC123").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn dropped_guard_releases_lease_even_with_an_inherited_file_description() {
+        let folder = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(folder.path()).unwrap();
+        let guard = ClientScratchGuard::acquire(&ws).unwrap();
+        let inherited = guard._lock.try_clone().unwrap();
+        assert!(ClientScratchGuard::acquire(&ws).is_err());
+        drop(guard);
+        let replacement = ClientScratchGuard::acquire(&ws).unwrap();
+        drop(inherited);
+        assert!(ClientScratchGuard::acquire(&ws).is_err());
+        drop(replacement);
     }
     #[test]
     fn concurrent_workers_cannot_recover_same_scratch() {
