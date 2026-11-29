@@ -156,3 +156,138 @@ fn rejects_gpu_unknown_or_insufficient_budget() {
     m["memory"]["max"]["devices"][0]["free"] = json!(12_000 * MIB);
     assert!(manager.validate_vram(&m).is_err());
 }
+
+async fn direct_server(
+    health: Value,
+    models: Value,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(vec![]));
+    let seen = calls.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 8192];
+            let n = socket.read(&mut bytes).await.unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]);
+            let path = request
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap();
+            seen.lock().await.push(path.to_string());
+            let body = match path {
+                "/health" => health.clone(),
+                "/v1/models" => models.clone(),
+                _ => json!({"error":"unexpected endpoint"}),
+            }
+            .to_string();
+            let wire=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            let _ = socket.write_all(wire.as_bytes()).await;
+        }
+    });
+    (host, calls, task)
+}
+fn direct_policy(host: String) -> Policy {
+    let mut policy = policy(host);
+    policy.mode = mai_runtime::supervisor::BackendMode::Direct;
+    policy
+}
+#[test]
+fn backend_mode_is_explicit_and_rejects_unknown_settings() {
+    use mai_runtime::supervisor::BackendMode;
+    assert_eq!(
+        BackendMode::from_setting(None).unwrap(),
+        BackendMode::Router
+    );
+    assert_eq!(
+        BackendMode::from_setting(Some("DIRECT")).unwrap(),
+        BackendMode::Direct
+    );
+    assert!(BackendMode::from_setting(Some("typo")).is_err());
+}
+#[tokio::test]
+async fn direct_mode_attaches_a_ready_single_model_without_router_mutations() {
+    let (host, calls, server) = direct_server(
+        json!({"status":"ok"}),
+        json!({"data":[{"id":"real-model","meta":{"n_ctx":4096}}]}),
+    )
+    .await;
+    let manager =
+        ModelSupervisor::new(direct_policy(host), Arc::new(FixedRam(Some(12_000 * MIB)))).unwrap();
+    let token = CancellationToken::new();
+    let guard = manager.acquire("real-model", &token).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(10),
+        manager.acquire("real-model", &token)
+    )
+    .await
+    .is_err());
+    assert_eq!(*calls.lock().await, vec!["/health", "/v1/models"]);
+    drop(guard);
+    assert!(manager.acquire("other-model", &token).await.is_err());
+    assert!(calls
+        .lock()
+        .await
+        .iter()
+        .all(|p| p == "/health" || p == "/v1/models"));
+    server.abort();
+}
+#[tokio::test]
+async fn direct_mode_rejects_not_ready_multiple_and_missing_loaded_metadata() {
+    for (health, models) in [
+        (
+            json!({"status":"loading"}),
+            json!({"data":[{"id":"model","meta":{}}]}),
+        ),
+        (json!({"status":"ok"}), json!({"data":[]})),
+        (
+            json!({"status":"ok"}),
+            json!({"data":[{"id":"model","meta":{}},{"id":"other","meta":{}}]}),
+        ),
+        (
+            json!({"status":"ok"}),
+            json!({"data":[{"id":"model","meta":null}]}),
+        ),
+        (
+            json!({"status":"ok"}),
+            json!({"data":[{"id":"","meta":{}}]}),
+        ),
+    ] {
+        let (host, calls, server) = direct_server(health, models).await;
+        let manager =
+            ModelSupervisor::new(direct_policy(host), Arc::new(FixedRam(Some(12_000 * MIB))))
+                .unwrap();
+        assert!(manager
+            .acquire("model", &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(!calls
+            .lock()
+            .await
+            .iter()
+            .any(|path| path.starts_with("/models")));
+        server.abort();
+    }
+}
+#[tokio::test]
+async fn direct_mode_preserves_ram_guard_before_contacting_the_server() {
+    let (host, calls, server) = direct_server(
+        json!({"status":"ok"}),
+        json!({"data":[{"id":"model","meta":{}}]}),
+    )
+    .await;
+    for ram in [None, Some(1024 * MIB)] {
+        let manager =
+            ModelSupervisor::new(direct_policy(host.clone()), Arc::new(FixedRam(ram))).unwrap();
+        assert!(manager
+            .acquire("model", &CancellationToken::new())
+            .await
+            .is_err());
+    }
+    assert!(calls.lock().await.is_empty());
+    server.abort();
+}

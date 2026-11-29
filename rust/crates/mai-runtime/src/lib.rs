@@ -209,7 +209,13 @@ impl<M: Model> Engine<M> {
             }
             rounds += 1;
             let callable_this_round = enabled.clone();
-            let mut schemas = vec![manual_schema(&self.registry)];
+            // JSON Schema forbids enum=[]. A tool-free run has no activation
+            // capability to advertise, rather than an invalid empty catalog.
+            let mut schemas = if self.registry.tools.is_empty() {
+                Vec::new()
+            } else {
+                vec![manual_schema(&self.registry)]
+            };
             schemas.extend(
                 enabled
                     .iter()
@@ -358,7 +364,7 @@ fn manual_schema(registry: &Registry) -> ToolSchema {
         description: "Activate tools by their exact registered names".into(),
         parameters: json!({
             "type":"object",
-            "properties":{"tools":{"type":"array","items":{"type":"string","enum":registry.names()}}},
+            "properties":{"tools":{"type":"array","minItems":1,"items":{"type":"string","enum":registry.names()}}},
             "required":["tools"], "additionalProperties":false
         }),
     }
@@ -369,6 +375,9 @@ fn activate(
     enabled: &mut BTreeSet<String>,
     args: &Value,
 ) -> Result<Value, String> {
+    if registry.tools.is_empty() {
+        return Err("no tools are registered".into());
+    }
     let schema = manual_schema(registry);
     validate_arguments(&schema.parameters, args)?;
     let selected = args

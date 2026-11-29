@@ -20,6 +20,28 @@ pub struct LlamaConfig {
     pub max_output_tokens: u32,
 }
 
+/// Explicit request control; normal MAI chat leaves this unset (model auto).
+#[derive(Clone, Debug)]
+pub enum ToolSelection {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+impl ToolSelection {
+    fn wire(&self, available: &[ToolSchema]) -> Result<Value, String> {
+        match self {
+            Self::Auto => Ok(json!("auto")),
+            Self::None => Ok(json!("none")),
+            Self::Required if !available.is_empty() => Ok(json!("required")),
+            Self::Required => Err("tool selection requires advertised tools".into()),
+            Self::Function(name) if available.iter().any(|tool| tool.name == *name) => {
+                Ok(json!({"type":"function","function":{"name":name}}))
+            }
+            Self::Function(_) => Err("selected tool is not advertised in this round".into()),
+        }
+    }
+}
 pub struct LlamaCpp {
     client: Client,
     url: Url,
@@ -31,6 +53,7 @@ pub struct LlamaCpp {
     memory: Option<MemorySession>,
     progress: Option<watch::Sender<StreamProgress>>,
     inference_round: usize,
+    tool_selection: Option<ToolSelection>,
 }
 
 impl LlamaCpp {
@@ -63,6 +86,7 @@ impl LlamaCpp {
             memory: None,
             progress: None,
             inference_round: 0,
+            tool_selection: None,
         })
     }
 
@@ -85,6 +109,9 @@ impl LlamaCpp {
         }
         self.progress = Some(progress);
         Ok(self)
+    }
+    pub fn set_tool_selection(&mut self, selection: ToolSelection) {
+        self.tool_selection = Some(selection);
     }
     async fn post(&self, body: &Value) -> Result<reqwest::Response, String> {
         let mut response = self
@@ -336,7 +363,7 @@ impl LlamaCpp {
             }
         }
         messages.extend(self.wire.iter().cloned());
-        let body = json!({
+        let mut body = json!({
             "model": self.config.model,
             "messages": messages,
             "tools": tools,
@@ -344,12 +371,35 @@ impl LlamaCpp {
             "cache_prompt":true,
             "max_tokens":self.config.max_output_tokens
         });
+        if let Some(selection) = &self.tool_selection {
+            body["tool_choice"] = selection.wire(available)?;
+        }
         let (data, mut progress) = if self.progress.is_some() {
             let (data, progress) = self.streamed(&body, self.inference_round).await?;
             (data, Some(progress))
         } else {
             (self.send(&body).await?, None)
         };
+        if let Some(selection) = &self.tool_selection {
+            let calls = data["choices"][0]["message"]["tool_calls"].as_array();
+            let count = calls.map_or(0, Vec::len);
+            match selection {
+                ToolSelection::None if count != 0 => {
+                    return Err("server called a tool while tool selection was none".into())
+                }
+                ToolSelection::Required | ToolSelection::Function(_) if count == 0 => {
+                    return Err("server omitted the required tool call".into())
+                }
+                ToolSelection::Function(name)
+                    if calls.is_some_and(|calls| {
+                        calls.iter().any(|call| call["function"]["name"] != *name)
+                    }) =>
+                {
+                    return Err("server called a different tool than requested".into())
+                }
+                _ => {}
+            }
+        }
         let step = self.accept_completion(&data)?;
         if let Some(update) = progress.as_mut() {
             update.complete = true;

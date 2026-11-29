@@ -243,3 +243,9 @@ Aside의 별도 메모리 도구·외부 에이전트는 가져오지 않는다.
 Web 채팅을 `stream=true`로 전환하고 SSE의 생각·본문·도구 호출 조각을 Rust에서 증분 조립한다. 정상 종료 사유와 `[DONE]`, 완성된 도구 인자를 검증한 뒤에만 Engine으로 전달한다. 기존 UI의 `thinking`/`stream_progress`에 최근 미리보기를 제공하며, 최종답변과 메모리는 정상 완료 후에만 반영한다. 최신 진행 스냅샷 하나와 길이 제한으로 미리보기 메모리를 제한하고, 취소·시간 초과 시 해당 HTTP 요청을 닫는다.
 
 완료 직전의 이벤트 수신 경합으로 마지막 도구 로그가 빠질 수 있던 부분도 수정했다. 로컬 전체 152개 테스트·포맷·Clippy를 통과했다. 계약·자원 상한·JSON 호환·검증 범위는 [스트리밍과 작업 진행 상태](docs/stream-progress.md)에 정리했다. 실제 GGUF·사용자 PC UI E2E와 반복 추론/도구 실패 가드 이식은 후속 작업이다.
+
+## Turn 18 — 실제 GGUF 연결·통합 검증 (2026-11-30)
+
+이미 GGUF 한 개를 로드한 일반 llama.cpp에 연결하는 `MAI_RUST_LLAMA_MODE=direct`를 추가했다. 기본 `router`와 기존 GPU/단일 상주 보호는 유지한다. 직접 모드는 실제 `/health`와 `/v1/models`를 검사하고 다른 모델로 자동 전환하거나 라우터 API로 재시도하지 않는다. 출력 상한은 `MAI_RUST_MAX_OUTPUT_TOKENS`로 명시할 수 있으며 기본 32768은 유지한다.
+
+공식 Qwen3-0.6B Q8_0 및 llama.cpp b12849의 CPU 빌드로 실제 Web API 로그인·스트리밍·계산기, 제어된 네이티브 도구 왕복, 사실 추출/임시 SQLite 저장/검색, 생성 취소를 실행했다. 빈 Registry의 잘못된 enum 스키마와 `cargo run -p mai-web` 실행 대상 모호성도 수정했다. 재현 설정과 품질·환경 제한은 [실제 GGUF 연결](docs/gguf-connection.md)에 있다. Ornith 9B와 사용자 GPU의 실기 검증은 남아 있다.

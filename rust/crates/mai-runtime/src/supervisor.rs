@@ -22,9 +22,26 @@ impl RamProbe for PhysicalRam {
         (n > 0).then_some(n)
     }
 }
+/// Direct mode attaches only to a single already-loaded llama.cpp server.
+/// It never falls back from the guarded router or loads/unloads a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendMode {
+    Router,
+    Direct,
+}
+impl BackendMode {
+    pub fn from_setting(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("router") => Ok(Self::Router),
+            Some("direct") => Ok(Self::Direct),
+            _ => Err("MAI_RUST_LLAMA_MODE must be router or direct".into()),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub host: String,
+    pub mode: BackendMode,
     pub min_ram_mib: u64,
     pub min_vram_mib: u64,
     pub unload_timeout: Duration,
@@ -35,6 +52,7 @@ impl Policy {
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
+            mode: BackendMode::Router,
             min_ram_mib: 6144,
             min_vram_mib: 1024,
             unload_timeout: Duration::from_secs(30),
@@ -96,6 +114,9 @@ impl ModelSupervisor {
         Ok(())
     }
     pub async fn catalog(&self) -> Result<Vec<Value>, String> {
+        if self.policy.mode == BackendMode::Direct {
+            return self.direct_catalog().await;
+        }
         let r = self
             .client
             .get(format!("{}/models", self.host))
@@ -119,6 +140,56 @@ impl ModelSupervisor {
             }
         }
         Ok(entries.clone())
+    }
+    async fn direct_catalog(&self) -> Result<Vec<Value>, String> {
+        let health = self
+            .client
+            .get(format!("{}/health", self.host))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("direct llama.cpp health: {e}"))?;
+        if !health.status().is_success() {
+            return Err(format!("direct llama.cpp health HTTP {}", health.status()));
+        }
+        let health: Value = health
+            .json()
+            .await
+            .map_err(|e| format!("direct llama.cpp health JSON: {e}"))?;
+        if health["status"] != "ok" {
+            return Err("direct llama.cpp is not ready".into());
+        }
+        let response = self
+            .client
+            .get(format!("{}/v1/models", self.host))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("direct llama.cpp models: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "direct llama.cpp models HTTP {}",
+                response.status()
+            ));
+        }
+        let data: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("direct llama.cpp models JSON: {e}"))?;
+        let rows = data["data"]
+            .as_array()
+            .filter(|rows| rows.len() == 1)
+            .ok_or("direct llama.cpp requires exactly one loaded model")?;
+        let mut model = rows[0].clone();
+        if model["id"].as_str().is_none_or(|id| id.trim().is_empty()) || !model["meta"].is_object()
+        {
+            return Err("direct llama.cpp model ID/loaded metadata missing".into());
+        }
+        // UI status is derived from observed health and a single loaded model,
+        // never from a guessed router response or fabricated memory measurement.
+        model["status"] = json!({"value":"loaded"});
+        model["mai_backend"] = json!("direct");
+        Ok(vec![model])
     }
     async fn post(&self, path: &str, model: &str) -> Result<(), String> {
         let r = self
@@ -221,6 +292,20 @@ impl ModelSupervisor {
     }
     async fn ensure(&self, model: &str, cancel: &CancellationToken) -> Result<(), String> {
         self.check_ram()?;
+        if self.policy.mode == BackendMode::Direct {
+            let list = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>return Err("transition cancelled".into()),
+                result=self.catalog()=>result?,
+            };
+            if list[0]["id"].as_str() != Some(model) {
+                return Err(format!(
+                    "direct llama.cpp is serving a different model; requested {model}"
+                ));
+            }
+            self.check_ram()?;
+            return Ok(());
+        }
         let before = self.catalog().await?;
         if !before
             .iter()

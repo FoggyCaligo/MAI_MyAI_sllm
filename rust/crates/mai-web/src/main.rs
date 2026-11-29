@@ -21,7 +21,7 @@ use mai_runtime::{
     native_memory_write::FactWriter,
     native_tools::register_basics,
     stream_completion::StreamProgress,
-    supervisor::{ModelSupervisor, PhysicalRam, Policy},
+    supervisor::{BackendMode, ModelSupervisor, PhysicalRam, Policy},
     terminal_sessions::{register_terminal_sessions, TerminalSessions},
     workspace_route::{register_switch, route_tool, WorkspaceRoute},
     workspace_tools::{register_workspace_reads, Workspace},
@@ -89,6 +89,8 @@ struct User {
 struct Config {
     model: String,
     llama_url: String,
+    llama_mode: BackendMode,
+    max_output_tokens: u32,
     ui_dir: PathBuf,
     workspace_root: Option<PathBuf>,
     enable_terminal: bool,
@@ -177,6 +179,9 @@ struct App {
 }
 impl App {
     fn new(config: Config, users: Vec<User>) -> Result<Self, String> {
+        if config.max_output_tokens == 0 {
+            return Err("MAI_RUST_MAX_OUTPUT_TOKENS must be positive".into());
+        }
         let logins: HashSet<_> = users.iter().map(|u| u.user_id.as_str()).collect();
         let ids: HashSet<_> = users.iter().map(|u| u.db_id.as_str()).collect();
         if logins.len() != users.len()
@@ -227,10 +232,9 @@ impl App {
             (None, false) => None,
         };
         let workspace = root.as_ref().map(Workspace::new).transpose()?;
-        let supervisor = Arc::new(ModelSupervisor::new(
-            Policy::new(config.llama_url.clone()),
-            Arc::new(PhysicalRam),
-        )?);
+        let mut policy = Policy::new(config.llama_url.clone());
+        policy.mode = config.llama_mode;
+        let supervisor = Arc::new(ModelSupervisor::new(policy, Arc::new(PhysicalRam))?);
         Ok(Self {
             supervisor,
             remote: RemoteHub::new(),
@@ -734,7 +738,7 @@ async fn run_job(request: RunJob) {
     let config = LlamaConfig {
         endpoint: app.config.llama_url.clone(),
         model: selected.clone(),
-        max_output_tokens: 32768,
+        max_output_tokens: app.config.max_output_tokens,
     };
     let (tx, mut rx) = mpsc::channel(128);
     let (progress_tx, mut progress_rx) = watch::channel(StreamProgress::default());
@@ -1110,6 +1114,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config {
         model,
         llama_url: env::var("LLAMACPP_HOST").unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
+        llama_mode: BackendMode::from_setting(env::var("MAI_RUST_LLAMA_MODE").ok().as_deref())?,
+        max_output_tokens: env::var("MAI_RUST_MAX_OUTPUT_TOKENS")
+            .unwrap_or_else(|_| "32768".into())
+            .parse()?,
         ui_dir: ui,
         workspace_root: env::var_os("MAI_RUST_WORKSPACE_ROOT").map(PathBuf::from),
         memory_db: env::var_os("MAI_RUST_MEMORY_DB_PATH").map(PathBuf::from),
@@ -1149,6 +1157,8 @@ mod tests {
                 Config {
                     model: "test".into(),
                     llama_url: "http://127.0.0.1:0".into(),
+                    llama_mode: BackendMode::Router,
+                    max_output_tokens: 32768,
                     ui_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                         .join("../../../python/mai/app/static"),
                     workspace_root: None,
@@ -1181,6 +1191,8 @@ mod tests {
         let config = Config {
             model: "test".into(),
             llama_url: "http://127.0.0.1:0".into(),
+            llama_mode: BackendMode::Router,
+            max_output_tokens: 32768,
             ui_dir: PathBuf::from("."),
             workspace_root: None,
             enable_terminal: true,

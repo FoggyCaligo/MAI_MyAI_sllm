@@ -71,6 +71,8 @@ fn config() -> Config {
     Config {
         model: "test".into(),
         llama_url: "http://127.0.0.1:0".into(),
+        llama_mode: BackendMode::Router,
+        max_output_tokens: 32768,
         ui_dir: PathBuf::from("."),
         workspace_root: None,
         enable_terminal: false,
@@ -292,6 +294,9 @@ fn stable_owner_mapping_and_write_opt_in_fail_closed() {
     assert!(!memory_write_enabled(None).unwrap());
     assert!(memory_write_enabled(Some("1")).unwrap());
     assert!(memory_write_enabled(Some("typo")).is_err());
+    let mut invalid = config();
+    invalid.max_output_tokens = 0;
+    assert!(App::new(invalid, vec![owner()]).is_err());
     let app = App::new(config(), vec![owner()]).unwrap();
     assert_eq!(app.memory_user("login-owner").unwrap(), "stable-owner");
     assert!(app.memory_user("stable-owner").is_err());

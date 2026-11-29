@@ -396,3 +396,31 @@ async fn prior_tool_messages_cannot_be_injected_as_chat_history() {
         mai_runtime::RunError::InvalidInput
     );
 }
+
+#[tokio::test]
+async fn tool_free_runs_advertise_no_invalid_empty_enum_activation_schema() {
+    struct ToolFree;
+    impl Model for ToolFree {
+        fn next<'a>(
+            &'a mut self,
+            _history: &'a [mai_runtime::Message],
+            available: &'a [ToolSchema],
+        ) -> BoxFuture<'a, Result<ModelStep, String>> {
+            assert!(
+                available.is_empty(),
+                "no executable or activatable tools exist"
+            );
+            Box::pin(async { Ok(ModelStep::Final("done".into())) })
+        }
+    }
+    let mut engine = Engine::new(ToolFree, Registry::new(), Duration::from_secs(1)).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    assert_eq!(
+        engine
+            .run("hello", &CancellationToken::new(), &tx)
+            .await
+            .unwrap()
+            .answer,
+        "done"
+    );
+}

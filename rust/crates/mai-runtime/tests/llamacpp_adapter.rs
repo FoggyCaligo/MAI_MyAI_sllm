@@ -215,3 +215,57 @@ async fn fact_extractor_rejects_malformed_schema_truncation_and_tool_calls() {
     }
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn explicit_function_selection_is_forwarded_without_changing_auto_default() {
+    use mai_runtime::llamacpp::ToolSelection;
+    let (host,server)=serve(vec![json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+        "tool_calls":[{"id":"chosen","function":{"name":"tool_manual","arguments":"{\"tools\":[\"echo\"]}"}}]}}]})]).await;
+    let mut model = LlamaCpp::new(config(host)).unwrap();
+    model.set_tool_selection(ToolSelection::Function("tool_manual".into()));
+    assert!(matches!(
+        model.next(&user(), &manual()).await.unwrap(),
+        ModelStep::Calls(_)
+    ));
+    assert_eq!(
+        server.await.unwrap()[0]["tool_choice"],
+        json!({"type":"function","function":{"name":"tool_manual"}})
+    );
+    let (host,server)=serve(vec![json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"auto"}}]})]).await;
+    let mut model = LlamaCpp::new(config(host)).unwrap();
+    model.next(&user(), &[]).await.unwrap();
+    assert!(server.await.unwrap()[0].get("tool_choice").is_none());
+}
+#[tokio::test]
+async fn explicit_selection_cannot_force_an_unadvertised_tool() {
+    use mai_runtime::llamacpp::ToolSelection;
+    for (selection, schemas) in [
+        (ToolSelection::Function("not-registered".into()), manual()),
+        (ToolSelection::Required, vec![]),
+    ] {
+        let mut model = LlamaCpp::new(config("http://127.0.0.1:9".into())).unwrap();
+        model.set_tool_selection(selection);
+        let error = model.next(&user(), &schemas).await.unwrap_err();
+        assert!(error.contains("advertised"), "{error}");
+    }
+}
+#[tokio::test]
+async fn server_must_obey_explicit_required_none_and_function_selection() {
+    use mai_runtime::llamacpp::ToolSelection;
+    let call = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+        "tool_calls":[{"id":"a","function":{"name":"other","arguments":"{}"}}]}}]});
+    for (selection, response) in [
+        (ToolSelection::None, call.clone()),
+        (ToolSelection::Function("tool_manual".into()), call),
+        (
+            ToolSelection::Required,
+            json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"no call"}}]}),
+        ),
+    ] {
+        let (host, server) = serve(vec![response]).await;
+        let mut model = LlamaCpp::new(config(host)).unwrap();
+        model.set_tool_selection(selection);
+        assert!(model.next(&user(), &manual()).await.is_err());
+        server.await.unwrap();
+    }
+}
