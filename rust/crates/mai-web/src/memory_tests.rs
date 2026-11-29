@@ -46,6 +46,7 @@ fn config() -> Config {
         segment_db: None,
         memory_write: false,
         memory_auto_recall: false,
+        aside: None,
     }
 }
 fn owner() -> User {

@@ -11,6 +11,7 @@ use axum::{
     Json, Router,
 };
 use mai_runtime::{
+    aside_browser::{register_aside_browser, AsideBrowser, AsideConfig},
     file_mutations::{register_run_file_tools, RunFiles},
     llamacpp::{LlamaConfig, LlamaCpp},
     memory_postprocess::{
@@ -94,6 +95,7 @@ struct Config {
     segment_db: Option<PathBuf>,
     memory_write: bool,
     memory_auto_recall: bool,
+    aside: Option<AsideConfig>,
 }
 struct PreAuth {
     until: Instant,
@@ -700,6 +702,11 @@ async fn run_job(request: RunJob) {
     };
     let (tx, mut rx) = mpsc::channel(128);
     let memory_model = config.clone();
+    let aside_browser = app
+        .config
+        .aside
+        .clone()
+        .map(|config| Arc::new(AsideBrowser::new(config)));
     let mut automatic_recall = false;
     let outcome = {
         let task = async {
@@ -707,6 +714,9 @@ async fn run_job(request: RunJob) {
             let mut model = LlamaCpp::new(config).map_err(|err| err.to_string())?;
             let mut tools = Registry::new();
             register_basics(&mut tools)?;
+            if let Some(browser) = &aside_browser {
+                register_aside_browser(&mut tools, browser.clone(), cancel.clone())?;
+            }
             // The stable Python db_id is the memory owner, not the login name.
             // Search always opens a read-only connection, even when postprocessing
             // writes are explicitly enabled via a separate configuration flag.
@@ -788,6 +798,11 @@ async fn run_job(request: RunJob) {
         };
         outcome
     };
+    // Close this run's Aside MCP process, preserving the user's browser/tabs.
+    let aside_cleanup_error = match aside_browser {
+        Some(browser) => browser.close().await.err(),
+        None => None,
+    };
     // Wait for every in-flight blocking file operation before sealing and
     // deleting this run's scratch. Late queued operations observe the closed run.
     // Child shells must exit before their scratch directory is removed.
@@ -811,10 +826,18 @@ async fn run_job(request: RunJob) {
     } else {
         None
     };
-    let remote_cleanup_error = match (remote_cancel_error, remote_cleanup_error) {
-        (None, None) => None,
-        (Some(error), None) | (None, Some(error)) => Some(error),
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+    let errors: Vec<_> = [
+        remote_cancel_error,
+        remote_cleanup_error,
+        aside_cleanup_error,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let remote_cleanup_error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
     };
     let cleanup_error = match (cleanup_error, remote_cleanup_error) {
         (None, None) => None,
@@ -1052,6 +1075,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory_auto_recall: memory_auto_recall_enabled(
             env::var("MAI_RUST_MEMORY_AUTO_RECALL").ok().as_deref(),
         )?,
+        aside: AsideConfig::from_settings(
+            env::var("MAI_RUST_ENABLE_ASIDE").ok().as_deref(),
+            env::var_os("MAI_RUST_ASIDE_COMMAND").map(PathBuf::from),
+        )?,
         // All accounts accepted by this preview are OWNER_USERS owners.
         // Default on; 0/false/off explicitly disables terminal execution.
         enable_terminal: owner_terminal_enabled(
@@ -1087,6 +1114,7 @@ mod tests {
                     segment_db: None,
                     memory_write: false,
                     memory_auto_recall: false,
+                    aside: None,
                 },
                 vec![User {
                     user_id: "owner".into(),
@@ -1117,6 +1145,7 @@ mod tests {
             segment_db: None,
             memory_write: false,
             memory_auto_recall: false,
+            aside: None,
         };
         let app = App::new(config, vec![]).expect("owner workspace fallback");
         assert!(app.workspace.is_some());

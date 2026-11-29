@@ -58,7 +58,7 @@ impl Drop for TreeGuard {
     }
 }
 #[cfg(unix)]
-fn terminate_tree(pid: u32) {
+pub(crate) fn terminate_tree(pid: u32) {
     if pid <= i32::MAX as u32 {
         // All shell descendants inherit the newly created process group
         // unless they explicitly daemonize or create a new process group.
@@ -68,7 +68,7 @@ fn terminate_tree(pid: u32) {
     }
 }
 #[cfg(windows)]
-fn terminate_tree(pid: u32) {
+pub(crate) fn terminate_tree(pid: u32) {
     // taskkill /T /F traverses Windows child processes. Unlike job objects,
     // this is a best-effort cleanup and requires taskkill.exe availability.
     let _ = std::process::Command::new("taskkill.exe")

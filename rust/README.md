@@ -229,3 +229,11 @@ export MAI_RUST_MEMORY_AUTO_RECALL=1
 검증: Linux 전체 테스트 **127개**, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` 통과. Python에서 생성한 3단계 Working Graph/모델 스냅샷과 정책 문구 비교, HTTP 도구 활성화→검색→다음 모델 호출, 턴별 격리, 자동 회상 승인·오류 경로를 검증했다. 기준 테스트에서 확인된 워커 재시작 잠금 경합도 명시적 잠금 해제와 복제 파일 핸들 회귀 테스트로 수정했다.
 
 남은 작업: 실제 GGUF 추출·회상 품질과 컨텍스트 비용, Windows 실기·기존 학습 DB·Web UI E2E, 대형 그래프 탐색 성능, Python/Rust 동시 DB 사용 및 강제 종료 복구. 기존 Python 실행 코드와 Web UI는 수정하지 않았다.
+
+## Turn 16 — Aside 브라우저 MCP 연결 (2026-11-30)
+
+`MAI_RUST_ENABLE_ASIDE=1`이면 검색·브라우징용 `aside_browser`를 네이티브 도구 목록에 추가한다. 필요할 때 공식 `aside mcp`를 시작하고 현재 `browser_profiles`/`repl` 스키마를 조회한 뒤 호출한다. 한 요청 안에서 세션을 유지하고 완료/취소 시 브리지 프로세스를 종료한다. 기본값은 비활성이며, 실행파일 경로는 `MAI_RUST_ASIDE_COMMAND`로 지정할 수 있다. 실행 위치는 Host다.
+
+Aside의 별도 메모리 도구·외부 에이전트는 가져오지 않는다. 메모리·파일·터미널은 기존 네이티브 구현을 유지한다. 초기화·목록 페이지·응답 형식을 검증하고, 시간 초과/취소/절단 응답 뒤에는 결과 불명확 상태의 브라우저 동작을 자동 재실행하지 않는다.
+
+설정·모델 호출 예시·진단 명령·실기 검증 범위는 [Aside 브라우저 연결](docs/aside-browser.md)에 정리했다. 공식 CLI `1.26.1126.1735`와 초기화·도구 목록·종료를 확인했으며 로그인된 브라우저의 실제 검색·열람은 사용자 PC에서 검증해야 한다.
