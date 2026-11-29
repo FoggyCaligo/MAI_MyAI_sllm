@@ -1,0 +1,380 @@
+{
+  "reference": "Python WorkingGraph at 589ed78d",
+  "temporal_precedence": "Information recalled from persistent memory describes past conversations or past known state. Use recalled memory only as supporting context. The user's current message and current tool results take precedence whenever they differ from, update, or supersede recalled memory. When retrieved Fact nodes make incompatible claims about the same subject, property, and time scope, treat the Fact node with the latest created_at as authoritative for that conflict. Do not use retrieval rank, tool-call order, occurrence_count, or last_seen_at in place of created_at. Preserve facts about different historical periods; later recording alone does not erase historical facts. If conflicting nodes have indistinguishable created_at timestamps or incompatible provenance that prevents a reliable chronological resolution, state the conflict instead of inventing certainty.",
+  "cases": [
+    {
+      "center": 3,
+      "mark_expanded": false,
+      "nodes": [
+        {
+          "id": 3,
+          "node_type": "fact",
+          "text": "project location",
+          "payload": {},
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 1,
+          "node_type": "anchor",
+          "text": "user anchor",
+          "payload": {},
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        }
+      ],
+      "edges": [
+        {
+          "id": 10,
+          "from_node_id": 1,
+          "to_node_id": 3,
+          "relation": "asserted_fact",
+          "provenance": "user_assertion",
+          "created_at": "2026-11-01"
+        }
+      ],
+      "snapshot": {
+        "nodes": [
+          {
+            "id": 3,
+            "type": "fact",
+            "text": "project location",
+            "payload": {},
+            "occurrence_count": 1
+          },
+          {
+            "id": 1,
+            "type": "anchor",
+            "text": "user anchor",
+            "payload": {},
+            "occurrence_count": 1
+          }
+        ],
+        "edges": [
+          {
+            "id": 10,
+            "from_node_id": 1,
+            "to_node_id": 3,
+            "relation": "asserted_fact",
+            "provenance": "user_assertion",
+            "created_at": "2026-11-01"
+          }
+        ],
+        "expanded_node_ids": []
+      },
+      "model_snapshot": {
+        "nodes": [
+          {
+            "node_id": 3,
+            "node_type": "fact",
+            "data": "project location",
+            "created_at": "2026-11-01",
+            "provenance": [
+              "user_assertion"
+            ],
+            "evidence_id": null
+          }
+        ]
+      }
+    },
+    {
+      "center": 3,
+      "mark_expanded": true,
+      "nodes": [
+        {
+          "id": 1,
+          "node_type": "anchor",
+          "text": "user anchor",
+          "payload": {},
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 2,
+          "node_type": "concept",
+          "text": "MAI",
+          "payload": {},
+          "occurrence_count": 9,
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 3,
+          "node_type": "fact",
+          "text": "project location",
+          "payload": {},
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 4,
+          "node_type": "utterance",
+          "text": "original text",
+          "payload": {
+            "evidence_id": 8
+          },
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        }
+      ],
+      "edges": [
+        {
+          "id": 10,
+          "from_node_id": 1,
+          "to_node_id": 3,
+          "relation": "asserted_fact",
+          "provenance": "user_assertion",
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 11,
+          "from_node_id": 3,
+          "to_node_id": 2,
+          "relation": "mentions",
+          "provenance": "fact_index",
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 12,
+          "from_node_id": 1,
+          "to_node_id": 4,
+          "relation": "spoke",
+          "provenance": "user_utterance",
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 13,
+          "from_node_id": 4,
+          "to_node_id": 3,
+          "relation": "derived_fact",
+          "provenance": "user_assertion",
+          "created_at": "2026-11-01"
+        }
+      ],
+      "snapshot": {
+        "nodes": [
+          {
+            "id": 3,
+            "type": "fact",
+            "text": "project location",
+            "payload": {},
+            "occurrence_count": 1
+          },
+          {
+            "id": 1,
+            "type": "anchor",
+            "text": "user anchor",
+            "payload": {},
+            "occurrence_count": 1
+          },
+          {
+            "id": 2,
+            "type": "concept",
+            "text": "MAI",
+            "payload": {},
+            "occurrence_count": 9
+          },
+          {
+            "id": 4,
+            "type": "utterance",
+            "text": "original text",
+            "payload": {
+              "evidence_id": 8
+            },
+            "occurrence_count": 1
+          }
+        ],
+        "edges": [
+          {
+            "id": 10,
+            "from_node_id": 1,
+            "to_node_id": 3,
+            "relation": "asserted_fact",
+            "provenance": "user_assertion",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 11,
+            "from_node_id": 3,
+            "to_node_id": 2,
+            "relation": "mentions",
+            "provenance": "fact_index",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 12,
+            "from_node_id": 1,
+            "to_node_id": 4,
+            "relation": "spoke",
+            "provenance": "user_utterance",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 13,
+            "from_node_id": 4,
+            "to_node_id": 3,
+            "relation": "derived_fact",
+            "provenance": "user_assertion",
+            "created_at": "2026-11-01"
+          }
+        ],
+        "expanded_node_ids": [
+          3
+        ]
+      },
+      "model_snapshot": {
+        "nodes": [
+          {
+            "node_id": 3,
+            "node_type": "fact",
+            "data": "project location",
+            "created_at": "2026-11-01",
+            "provenance": [
+              "user_assertion"
+            ],
+            "evidence_id": null
+          },
+          {
+            "node_id": 4,
+            "node_type": "utterance",
+            "data": "original text",
+            "created_at": "2026-11-01",
+            "provenance": [
+              "user_utterance"
+            ],
+            "evidence_id": 8
+          }
+        ]
+      }
+    },
+    {
+      "center": 4,
+      "mark_expanded": true,
+      "nodes": [
+        {
+          "id": 3,
+          "node_type": "fact",
+          "text": "updated metadata",
+          "payload": {},
+          "occurrence_count": 2,
+          "created_at": "2026-11-01"
+        },
+        {
+          "id": 4,
+          "node_type": "utterance",
+          "text": "original text",
+          "payload": {
+            "evidence_id": 8
+          },
+          "occurrence_count": 1,
+          "created_at": "2026-11-01"
+        }
+      ],
+      "edges": [
+        {
+          "id": 12,
+          "from_node_id": 1,
+          "to_node_id": 4,
+          "relation": "spoke",
+          "provenance": "user_utterance",
+          "created_at": "2026-11-01"
+        }
+      ],
+      "snapshot": {
+        "nodes": [
+          {
+            "id": 3,
+            "type": "fact",
+            "text": "updated metadata",
+            "payload": {},
+            "occurrence_count": 2
+          },
+          {
+            "id": 1,
+            "type": "anchor",
+            "text": "user anchor",
+            "payload": {},
+            "occurrence_count": 1
+          },
+          {
+            "id": 2,
+            "type": "concept",
+            "text": "MAI",
+            "payload": {},
+            "occurrence_count": 9
+          },
+          {
+            "id": 4,
+            "type": "utterance",
+            "text": "original text",
+            "payload": {
+              "evidence_id": 8
+            },
+            "occurrence_count": 1
+          }
+        ],
+        "edges": [
+          {
+            "id": 10,
+            "from_node_id": 1,
+            "to_node_id": 3,
+            "relation": "asserted_fact",
+            "provenance": "user_assertion",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 11,
+            "from_node_id": 3,
+            "to_node_id": 2,
+            "relation": "mentions",
+            "provenance": "fact_index",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 12,
+            "from_node_id": 1,
+            "to_node_id": 4,
+            "relation": "spoke",
+            "provenance": "user_utterance",
+            "created_at": "2026-11-01"
+          },
+          {
+            "id": 13,
+            "from_node_id": 4,
+            "to_node_id": 3,
+            "relation": "derived_fact",
+            "provenance": "user_assertion",
+            "created_at": "2026-11-01"
+          }
+        ],
+        "expanded_node_ids": [
+          3,
+          4
+        ]
+      },
+      "model_snapshot": {
+        "nodes": [
+          {
+            "node_id": 3,
+            "node_type": "fact",
+            "data": "updated metadata",
+            "created_at": "2026-11-01",
+            "provenance": [
+              "user_assertion"
+            ],
+            "evidence_id": null
+          },
+          {
+            "node_id": 4,
+            "node_type": "utterance",
+            "data": "original text",
+            "created_at": "2026-11-01",
+            "provenance": [
+              "user_utterance"
+            ],
+            "evidence_id": 8
+          }
+        ]
+      }
+    }
+  ]
+}

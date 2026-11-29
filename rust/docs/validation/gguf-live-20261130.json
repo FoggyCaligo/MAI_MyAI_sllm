@@ -1,0 +1,250 @@
+{
+  "scope": "Synthetic test profile only. No real user memory or credentials are included.",
+  "date_kst": "2026-11-30",
+  "assets": {
+    "model": "Qwen/Qwen3-0.6B-GGUF / Qwen3-0.6B-Q8_0.gguf",
+    "model_bytes": 639446688,
+    "model_source": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF",
+    "gguf_sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+    "verification": "Matches official Hugging Face LFS metadata.",
+    "llama_build": "b12849 / 84250b88e",
+    "llama_asset": "llama-b12849-bin-ubuntu-x64.tar.gz",
+    "llama_asset_sha256": "be7fb87c97c3319aa0736ce66cce2b42d517ae436f9fe5cd241cc6925bc3e4c7",
+    "llama_source": "https://github.com/ggml-org/llama.cpp/releases/tag/b12849",
+    "backend": "CPU only; 2 threads; context 4096; one slot"
+  },
+  "web_api": {
+    "model": "Qwen3-0.6B-Q8_0.gguf",
+    "gguf_sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031",
+    "llama_build": "b12849 / 84250b88e",
+    "backend": "CPU, 2 threads, context 4096",
+    "checks": [
+      {
+        "name": "plain",
+        "status": "completed",
+        "seconds": 4.075,
+        "saw_live_thinking": true,
+        "polls": 41,
+        "response": {
+          "answer": "GGUF_READY only",
+          "model": "mai-gguf-smoke",
+          "model_rounds": 1,
+          "tools": [],
+          "verification_rejections": []
+        },
+        "error": null,
+        "stream_progress": {
+          "chunks": 82,
+          "complete": true,
+          "content": "GGUF_READY only",
+          "content_truncated": false,
+          "finish_reason": "stop",
+          "reasoning_diagnostics": null,
+          "round": 1,
+          "thinking_truncated": false,
+          "tool_call_fragments": 0
+        }
+      },
+      {
+        "name": "native_tool",
+        "status": "completed",
+        "seconds": 37.706,
+        "saw_live_thinking": true,
+        "polls": 371,
+        "response": {
+          "answer": "The result of $ 37 \\times 19 $ is **703**.",
+          "model": "mai-gguf-smoke",
+          "model_rounds": 3,
+          "tools": [
+            {
+              "arguments": {},
+              "error_type": null,
+              "name": "tool_manual",
+              "ok": true,
+              "result": "{\"activated\":true}"
+            },
+            {
+              "arguments": {},
+              "error_type": null,
+              "name": "tool_manual",
+              "ok": true,
+              "result": "{\"activated\":true}"
+            },
+            {
+              "arguments": {},
+              "error_type": null,
+              "name": "calculator",
+              "ok": true,
+              "result": "{\"expression\":\"37*19\",\"result\":\"703\"}"
+            }
+          ],
+          "verification_rejections": []
+        },
+        "error": null,
+        "stream_progress": {
+          "chunks": 133,
+          "complete": true,
+          "content": "The result of $ 37 \\times 19 $ is **703**.",
+          "content_truncated": false,
+          "finish_reason": "stop",
+          "reasoning_diagnostics": null,
+          "round": 3,
+          "thinking_truncated": false,
+          "tool_call_fragments": 0
+        }
+      }
+    ],
+    "catalog": {
+      "backend": "llamacpp",
+      "current": "mai-gguf-smoke",
+      "labels": {
+        "mai-gguf-smoke": "mai-gguf-smoke"
+      },
+      "locked": false,
+      "models": [
+        "mai-gguf-smoke"
+      ]
+    }
+  },
+  "native_protocol_test": {
+    "selection_policy": "Explicit tool_manual -> read_probe -> none, only for this test. Production MAI leaves tool_choice unset.",
+    "results": {
+      "cancel": {
+        "complete": false,
+        "status": "cancelled"
+      },
+      "execution": "CPU, 2 threads, context 4096",
+      "gguf_bytes": 639446688,
+      "gguf_file": "mai-qwen3-0.6b-q8.gguf",
+      "memory": {
+        "recalled": {
+          "nodes": [
+            {
+              "created_at": "2026-11-29T23:00:20.647582+00:00",
+              "data": "My preferred drink is tea.",
+              "evidence_id": null,
+              "node_id": 2,
+              "node_type": "fact",
+              "provenance": [
+                "user_assertion"
+              ]
+            }
+          ]
+        },
+        "seconds": 7.953832295,
+        "update": {
+          "evidence_id": 1,
+          "extraction_error": null,
+          "fact_ids": [
+            2
+          ],
+          "status": "stored"
+        }
+      },
+      "model_metadata": [
+        {
+          "aliases": [
+            "mai-live-gguf"
+          ],
+          "architecture": {
+            "input_modalities": [
+              "text"
+            ],
+            "output_modalities": [
+              "text"
+            ]
+          },
+          "created": 1795993165,
+          "id": "mai-live-gguf",
+          "mai_backend": "direct",
+          "meta": {
+            "ftype": "Q8_0",
+            "n_ctx": 4096,
+            "n_ctx_train": 40960,
+            "n_embd": 1024,
+            "n_params": 596049920,
+            "n_vocab": 151936,
+            "size": 633495552,
+            "vocab_type": 2
+          },
+          "object": "model",
+          "owned_by": "llamacpp",
+          "status": {
+            "value": "loaded"
+          },
+          "tags": []
+        }
+      ],
+      "native_tool": {
+        "answer": "The probe value is: `b56b5191-e47d-49db-a193-130cf118d734`.",
+        "events": [
+          {
+            "kind": "started"
+          },
+          {
+            "callable": [
+              "tool_manual"
+            ],
+            "kind": "round",
+            "number": 1
+          },
+          {
+            "kind": "tool",
+            "name": "tool_manual",
+            "ok": true,
+            "result": {
+              "activated": true
+            }
+          },
+          {
+            "callable": [
+              "tool_manual",
+              "read_probe"
+            ],
+            "kind": "round",
+            "number": 2
+          },
+          {
+            "kind": "tool",
+            "name": "read_probe",
+            "ok": true,
+            "result": {
+              "probe_value": "b56b5191-e47d-49db-a193-130cf118d734"
+            }
+          },
+          {
+            "callable": [
+              "tool_manual",
+              "read_probe"
+            ],
+            "kind": "round",
+            "number": 3
+          },
+          {
+            "answer": "The probe value is: `b56b5191-e47d-49db-a193-130cf118d734`.",
+            "kind": "final"
+          }
+        ],
+        "rounds": 3,
+        "seconds": 41.974121777
+      },
+      "plain": {
+        "answer": "My preferred drink is tea. Let me know how I can assist!",
+        "seconds": 4.778246495,
+        "stream_complete": true
+      }
+    }
+  },
+  "observed_findings": [
+    "A normal standalone llama.cpp server omits router status metadata. Added explicit direct attachment mode, retaining router mode by default.",
+    "A tool-free Engine advertised an illegal empty JSON Schema enum. Fixed by exposing no activation tool for an empty registry.",
+    "The existing cargo run command was ambiguous after adding mai-worker. Set mai-web as package default-run.",
+    "An unseeded 0.6B run skipped calculator after activation, and an unforced custom-probe run exceeded the test deadline. These model-choice failures were not treated as successful tool tests. The controlled protocol test uses explicit tool selection to separate transport execution from model planning quality.",
+    "The first plain web reply included an extra word despite an exact-text request. This is not a model-quality or Ornith 9B benchmark."
+  ],
+  "remaining": [
+    "User Windows PC and Ornith-1.5-9B Q8 with RX6800XT have not been tested.",
+    "GPU allocation, GGUF auto-start/download, and router transition behavior are not managed by direct attachment mode.",
+    "No real user memory DB was opened or migrated."
+  ]
+}
