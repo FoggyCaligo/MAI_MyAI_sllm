@@ -1,13 +1,16 @@
 //! Read-only compatibility adapter for the existing Python MAI memory.sqlite3.
 //! This module never migrates, initializes, or changes the user's database.
 //! Only the authenticated owner's fact/utterance nodes are observable.
-use crate::{Registry, Tool, ToolSchema};
+use crate::{
+    working_memory::{MemoryEdge, MemoryNode, WorkingGraph},
+    Registry, Tool, ToolSchema,
+};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -51,6 +54,9 @@ impl NativeMemory {
         Ok(connection)
     }
     pub fn search(&self, input: &Value) -> Result<Value, String> {
+        self.lookup(input).map(|recall| recall.output)
+    }
+    fn lookup(&self, input: &Value) -> Result<Recall, String> {
         let obj = input
             .as_object()
             .ok_or("memory_search arguments must be an object")?;
@@ -76,24 +82,18 @@ impl NativeMemory {
             if id < 1 || query.is_some() || keyword.is_some() || limit.is_some() {
                 return Err("node_id cannot combine with other selectors".into());
             }
-            return self.expand(id);
+            let mut db = self.open()?;
+            let snapshot = db.transaction().map_err(|e| e.to_string())?;
+            let graph = self.expand(&snapshot, id)?;
+            return Ok(Recall::from_graph(graph));
         }
-        let mut db = self.open()?;
+        let db = self.open()?;
         if let Some(text) = query.or(keyword) {
             if text.trim().is_empty() {
                 return Err("query must not be empty".into());
             }
             let expr = parse_boolean(text)?;
-            let snapshot = db.transaction().map_err(|e| e.to_string())?;
-            let matched = ranked_matches(&snapshot, self.owner.as_str(), &expr)?;
-            let max = limit.unwrap_or(50) as usize;
-            let mut nodes = Vec::new();
-            for id in matched.into_iter().take(max) {
-                if let Some(node) = load_owned(&snapshot, self.owner.as_str(), id)? {
-                    nodes.push(node);
-                }
-            }
-            return Ok(json!({"nodes":nodes}));
+            return self.recall_expression(&expr, limit.unwrap_or(50) as usize);
         }
         let limit = limit.ok_or("limit required for recent overview")?;
         let anchor:Option<(i64,String,String)>=db.query_row(
@@ -101,8 +101,10 @@ impl NativeMemory {
             params![self.owner.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
             .optional().map_err(|e|e.to_string())?;
         let Some((anchor_id, anchor_text, payload)) = anchor else {
-            return Ok(json!({"user_anchor":null,"memories":[]}));
+            return Ok(Recall::overview(json!({"user_anchor":null,"memories":[]})));
         };
+        // The mapped anchor is itself authenticated before returning metadata.
+        owned_anchor(&db, self.owner.as_str())?;
         let mut stmt=db.prepare(
             "SELECT n.id,n.node_type,n.canonical_text,n.payload_json,n.created_at,n.last_seen_at
              FROM edges e JOIN nodes n ON n.id=e.to_node_id
@@ -132,95 +134,211 @@ impl NativeMemory {
                 "created_at":created,"last_seen_at":seen}),
             );
         }
-        Ok(
+        Ok(Recall::overview(
             json!({"user_anchor":{"id":anchor_id,"type":"anchor","text":anchor_text,
             "payload":parse_payload(&payload)?},"memories":memories}),
-        )
+        ))
     }
-    fn expand(&self, id: i64) -> Result<Value, String> {
-        let db = self.open()?;
-        let anchor: Option<i64> = db
-            .query_row(
-                "SELECT node_id FROM user_anchors WHERE user_id=?1",
-                params![self.owner.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let Some(anchor) = anchor else {
-            return Err("user memory anchor does not exist".into());
-        };
-        if id != anchor && load_owned(&db, self.owner.as_str(), id)?.is_none() {
-            return Err("memory node does not belong to the current user".into());
+    fn recall_expression(&self, expr: &Expr, limit: usize) -> Result<Recall, String> {
+        let mut db = self.open()?;
+        let snapshot = db.transaction().map_err(|e| e.to_string())?;
+        let anchor = owned_anchor(&snapshot, self.owner.as_str())?;
+        let matched = ranked_matches(&snapshot, self.owner.as_str(), expr)?;
+        let mut graph = WorkingGraph::default();
+        for id in matched.into_iter().take(limit) {
+            if let Some(path) = owned_path(&snapshot, self.owner.as_str(), id, anchor.id)? {
+                graph.merge(path);
+            }
         }
-        let mut ids = BTreeSet::new();
-        ids.insert(id);
-        if id == anchor {
+        Ok(Recall::from_graph(graph))
+    }
+    fn expand(&self, db: &Connection, id: i64) -> Result<WorkingGraph, String> {
+        let anchor = owned_anchor(db, self.owner.as_str())?;
+        let center = load_visible(db, self.owner.as_str(), id)?
+            .filter(|node| {
+                node.id == anchor.id || matches!(node.node_type.as_str(), "fact" | "utterance")
+            })
+            .ok_or("memory node does not belong to the current user")?;
+        let mut graph = WorkingGraph::default();
+        graph.insert_node(center);
+        if id == anchor.id {
+            // Match Python's bounded anchor context: repeated Facts first,
+            // then recency. Raw utterances are not anchor-context candidates.
             let mut stmt = db
                 .prepare(
                     "SELECT n.id FROM edges e JOIN nodes n ON n.id=e.to_node_id
-                 WHERE e.from_node_id=?1 AND e.relation IN ('spoke','asserted_fact')
-                 AND n.node_type IN ('fact','utterance')
-                 AND json_extract(n.payload_json,'$.user_id')=?2
-                 ORDER BY n.last_seen_at DESC,n.id DESC LIMIT 5",
+                 WHERE e.from_node_id=?1 AND e.relation='asserted_fact'
+                 AND n.node_type='fact' AND json_extract(n.payload_json,'$.user_id')=?2
+                 ORDER BY n.occurrence_count DESC,n.last_seen_at DESC,n.id DESC LIMIT 5",
                 )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
+            let ids = stmt
                 .query_map(params![id, self.owner.as_str()], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            for row in rows {
-                ids.insert(row.map_err(|e| e.to_string())?);
+            for node_id in ids {
+                if let Some(path) = owned_path(db, self.owner.as_str(), node_id, anchor.id)? {
+                    graph.merge(path);
+                }
             }
         } else {
-            // Filter every one-hop neighbor by ownership; shared Concept nodes
-            // must never disclose another user's connected memories.
-            let mut stmt = db
-                .prepare(
-                    "SELECT DISTINCT n.id FROM edges e JOIN nodes n
-                 ON n.id=CASE WHEN e.from_node_id=?1 THEN e.to_node_id ELSE e.from_node_id END
-                 WHERE (e.from_node_id=?1 OR e.to_node_id=?1)
-                 AND n.node_type IN ('fact','utterance')
-                 AND json_extract(n.payload_json,'$.user_id')=?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![id, self.owner.as_str()], |r| r.get::<_, i64>(0))
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                ids.insert(row.map_err(|e| e.to_string())?);
+            for edge in incident_edges(db, id)? {
+                let neighbor_id = if edge.from_node_id == id {
+                    edge.to_node_id
+                } else {
+                    edge.from_node_id
+                };
+                if let Some(node) = load_visible(db, self.owner.as_str(), neighbor_id)? {
+                    graph.insert_node(node);
+                    graph.insert_edge(edge);
+                    if let Some(path) = owned_path(db, self.owner.as_str(), neighbor_id, anchor.id)?
+                    {
+                        graph.merge(path);
+                    }
+                }
             }
         }
-        let mut nodes = Vec::new();
-        if id == anchor {
-            // The authenticated user's anchor is a valid expansion target,
-            // but load_owned deliberately filters out anchor nodes. Return
-            // only the anchor linked by user_anchors, never an arbitrary one.
-            let anchor_node: (String, String, String) = db
-                .query_row(
-                    "SELECT n.canonical_text,n.payload_json,n.created_at
-                     FROM user_anchors a JOIN nodes n ON n.id=a.node_id
-                     WHERE a.user_id=?1 AND n.id=?2 AND n.node_type='anchor'",
-                    params![self.owner.as_str(), anchor],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(|e| e.to_string())?;
-            let payload = parse_payload(&anchor_node.1)?;
-            if payload.get("user_id").and_then(Value::as_str) != Some(self.owner.as_str()) {
-                return Err("memory anchor owner mismatch".into());
-            }
-            nodes.push(json!({
-                "node_id":anchor,"node_type":"anchor","data":anchor_node.0,
-                "created_at":anchor_node.2,"provenance":[],"evidence_id":null
-            }));
-        }
-        for node_id in ids {
-            if let Some(node) = load_owned(&db, self.owner.as_str(), node_id)? {
-                nodes.push(node);
-            }
-        }
-        Ok(json!({"nodes":nodes}))
+        graph.mark_expanded(id);
+        Ok(graph)
     }
 }
+
+struct Recall {
+    output: Value,
+    graph: WorkingGraph,
+}
+impl Recall {
+    fn from_graph(graph: WorkingGraph) -> Self {
+        Self {
+            output: graph.model_snapshot(),
+            graph,
+        }
+    }
+    fn overview(output: Value) -> Self {
+        // Python overview is a bounded inspection, not graph expansion.
+        Self {
+            output,
+            graph: WorkingGraph::default(),
+        }
+    }
+}
+
+fn load_visible(db: &Connection, owner: &str, id: i64) -> Result<Option<MemoryNode>, String> {
+    let row: Option<(String, String, String, i64, String)> = db.query_row(
+        "SELECT n.node_type,n.canonical_text,n.payload_json,n.occurrence_count,n.created_at
+         FROM nodes n WHERE n.id=?1 AND (n.node_type='concept' OR
+             (n.node_type IN ('fact','utterance') AND json_extract(n.payload_json,'$.user_id')=?2) OR
+             (n.node_type='anchor' AND json_extract(n.payload_json,'$.user_id')=?2 AND
+                 EXISTS(SELECT 1 FROM user_anchors a WHERE a.user_id=?2 AND a.node_id=n.id)))",
+        params![id, owner], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))
+    ).optional().map_err(|e| e.to_string())?;
+    row.map(|(node_type, text, payload, occurrence_count, created_at)| {
+        Ok(MemoryNode {
+            id,
+            node_type,
+            text,
+            payload: parse_payload(&payload)?,
+            occurrence_count,
+            created_at,
+        })
+    })
+    .transpose()
+}
+fn owned_anchor(db: &Connection, owner: &str) -> Result<MemoryNode, String> {
+    let id: i64 = db
+        .query_row(
+            "SELECT node_id FROM user_anchors WHERE user_id=?1",
+            [owner],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or("user memory anchor does not exist")?;
+    load_visible(db, owner, id)?
+        .filter(|n| n.node_type == "anchor")
+        .ok_or_else(|| "memory anchor owner mismatch".into())
+}
+fn incident_edges(db: &Connection, id: i64) -> Result<Vec<MemoryEdge>, String> {
+    let mut stmt = db
+        .prepare(
+            "SELECT id,from_node_id,to_node_id,relation,provenance,created_at FROM edges
+         WHERE from_node_id=?1 OR to_node_id=?1 ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([id], |r| {
+            Ok(MemoryEdge {
+                id: r.get(0)?,
+                from_node_id: r.get(1)?,
+                to_node_id: r.get(2)?,
+                relation: r.get(3)?,
+                provenance: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+fn owned_path(
+    db: &Connection,
+    owner: &str,
+    start: i64,
+    anchor: i64,
+) -> Result<Option<WorkingGraph>, String> {
+    let mut queue = VecDeque::from([start]);
+    let mut previous = BTreeMap::from([(start, None)]);
+    while let Some(current) = queue.pop_front() {
+        if current == anchor {
+            break;
+        }
+        for edge in incident_edges(db, current)? {
+            let neighbor = if edge.from_node_id == current {
+                edge.to_node_id
+            } else {
+                edge.from_node_id
+            };
+            if previous.contains_key(&neighbor) || load_visible(db, owner, neighbor)?.is_none() {
+                continue;
+            }
+            previous.insert(neighbor, Some((current, edge)));
+            queue.push_back(neighbor);
+        }
+    }
+    if !previous.contains_key(&anchor) {
+        return Ok(None);
+    }
+    let mut nodes = vec![anchor];
+    let mut edges = Vec::new();
+    let mut cursor = anchor;
+    while cursor != start {
+        let (parent, edge) = previous[&cursor].as_ref().ok_or("invalid memory path")?;
+        nodes.push(*parent);
+        edges.push(edge.clone());
+        cursor = *parent;
+    }
+    let mut graph = WorkingGraph::default();
+    for id in nodes.into_iter().rev() {
+        if let Some(node) = load_visible(db, owner, id)? {
+            if node.node_type != "concept" {
+                graph.insert_node(node);
+            }
+        }
+    }
+    for edge in edges.into_iter().rev() {
+        // Query recall retains content paths only, like Python _content_only.
+        let from = load_visible(db, owner, edge.from_node_id)?;
+        let to = load_visible(db, owner, edge.to_node_id)?;
+        if from.is_some_and(|n| n.node_type != "concept")
+            && to.is_some_and(|n| n.node_type != "concept")
+        {
+            graph.insert_edge(edge);
+        }
+    }
+    Ok(Some(graph))
+}
+
 fn parse_payload(text: &str) -> Result<Value, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("invalid saved payload: {e}"))?;
@@ -228,38 +346,6 @@ fn parse_payload(text: &str) -> Result<Value, String> {
         return Err("memory payload must be an object".into());
     }
     Ok(value)
-}
-fn load_owned(db: &Connection, owner: &str, id: i64) -> Result<Option<Value>, String> {
-    let row: Option<(String, String, String, String)> = db
-        .query_row(
-            "SELECT node_type,canonical_text,payload_json,created_at FROM nodes
-         WHERE id=?1 AND node_type IN ('fact','utterance')
-         AND json_extract(payload_json,'$.user_id')=?2",
-            params![id, owner],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((kind, text, payload, created)) = row else {
-        return Ok(None);
-    };
-    let payload = parse_payload(&payload)?;
-    let evidence = payload.get("evidence_id").cloned().unwrap_or(Value::Null);
-    // Ownership edge provenance must be an actual graph assertion.
-    let mut stmt = db
-        .prepare(
-            "SELECT DISTINCT provenance FROM edges
-         WHERE to_node_id=?1 AND relation IN ('spoke','asserted_fact','derived_fact')
-         ORDER BY id",
-        )
-        .map_err(|e| e.to_string())?;
-    let sources = stmt
-        .query_map(params![id], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(Some(json!({"node_id":id,"node_type":kind,"data":text,
-        "created_at":created,"provenance":sources,"evidence_id":evidence})))
 }
 fn string_param<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     match v.get(key) {
@@ -594,7 +680,59 @@ fn evaluate(
             .collect()),
     }
 }
+/// One authenticated run's recall graph; never shared between users or turns.
+#[derive(Clone)]
+pub struct MemorySession {
+    memory: NativeMemory,
+    graph: Arc<Mutex<WorkingGraph>>,
+}
+impl MemorySession {
+    pub fn new(memory: NativeMemory) -> Self {
+        Self {
+            memory,
+            graph: Arc::new(Mutex::new(WorkingGraph::default())),
+        }
+    }
+    pub fn search(&self, args: &Value) -> Result<Value, String> {
+        let recall = self.memory.lookup(args)?;
+        self.accept(recall)
+    }
+    fn accept(&self, recall: Recall) -> Result<Value, String> {
+        self.graph
+            .lock()
+            .map_err(|_| "working memory lock poisoned")?
+            .merge(recall.graph);
+        Ok(recall.output)
+    }
+    /// Raw user text is lexical data, never parsed as a Boolean expression.
+    pub fn auto_recall(&self, user_text: &str) -> Result<bool, String> {
+        if user_text.trim().is_empty() {
+            return Err("auto recall requires user text".into());
+        }
+        let recall = self
+            .memory
+            .recall_expression(&Expr::Term(user_text.into()), 50)?;
+        let found = recall.graph.has_memories();
+        self.graph
+            .lock()
+            .map_err(|_| "working memory lock poisoned")?
+            .merge(recall.graph);
+        Ok(found)
+    }
+    pub fn graph(&self) -> Result<WorkingGraph, String> {
+        self.graph
+            .lock()
+            .map_err(|_| "working memory lock poisoned".into())
+            .map(|g| g.clone())
+    }
+}
 pub fn register_memory_search(registry: &mut Registry, memory: NativeMemory) -> Result<(), String> {
+    register_memory_session(registry, MemorySession::new(memory))
+}
+pub fn register_memory_session(
+    registry: &mut Registry,
+    memory: MemorySession,
+) -> Result<(), String> {
     registry.register(Tool{
         schema:ToolSchema{
             name:"memory_search".into(),
@@ -609,8 +747,12 @@ pub fn register_memory_search(registry: &mut Registry, memory: NativeMemory) -> 
         invoke:Arc::new(move |args|{
             let memory=memory.clone();
             Box::pin(async move{
-                tokio::task::spawn_blocking(move||memory.search(&args))
-                    .await.map_err(|e|format!("memory worker: {e}"))?
+                let reader = memory.memory.clone();
+                let recall = tokio::task::spawn_blocking(move||reader.lookup(&args))
+                    .await.map_err(|e|format!("memory worker: {e}"))??;
+                // Merge only after delivery: a timed-out/dropped tool future
+                // must not inject a late result into the next model request.
+                memory.accept(recall)
             })
         }),
     })
@@ -625,33 +767,33 @@ mod tests {
         let file = dir.path().join("memory.sqlite3");
         let db = Connection::open(&file).unwrap();
         db.execute_batch(
-            "CREATE TABLE nodes(id INTEGER PRIMARY KEY,node_type TEXT,canonical_text TEXT,payload_json TEXT,created_at TEXT,last_seen_at TEXT);
-             CREATE TABLE edges(id INTEGER PRIMARY KEY,from_node_id INTEGER,to_node_id INTEGER,relation TEXT,provenance TEXT);
+            "CREATE TABLE nodes(id INTEGER PRIMARY KEY,node_type TEXT,canonical_text TEXT,payload_json TEXT,created_at TEXT,last_seen_at TEXT,occurrence_count INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE edges(id INTEGER PRIMARY KEY,from_node_id INTEGER,to_node_id INTEGER,relation TEXT,provenance TEXT,created_at TEXT NOT NULL DEFAULT '2026-11-01');
              CREATE TABLE user_anchors(user_id TEXT,node_id INTEGER);
              CREATE TABLE memory_concept_exact(node_id INTEGER,canonical_text TEXT);
-             INSERT INTO nodes VALUES(1,'anchor','user_anchor::alice','{\"user_id\":\"alice\"}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(2,'anchor','user_anchor::bob','{\"user_id\":\"bob\"}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(3,'concept','alpha','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(4,'concept','beta','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(5,'concept','gamma','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(10,'fact','alpha preference','{\"user_id\":\"alice\"}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(11,'fact','alpha beta cancelled','{\"user_id\":\"alice\"}','2026-11-02','2026-11-02');
-             INSERT INTO nodes VALUES(12,'utterance','gamma user message','{\"user_id\":\"alice\",\"evidence_id\":17}','2026-11-03','2026-11-03');
-             INSERT INTO nodes VALUES(13,'fact','bob alpha secret','{\"user_id\":\"bob\"}','2026-11-03','2026-11-03');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(1,'anchor','user_anchor::alice','{\"user_id\":\"alice\"}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(2,'anchor','user_anchor::bob','{\"user_id\":\"bob\"}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(3,'concept','alpha','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(4,'concept','beta','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(5,'concept','gamma','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(10,'fact','alpha preference','{\"user_id\":\"alice\"}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(11,'fact','alpha beta cancelled','{\"user_id\":\"alice\"}','2026-11-02','2026-11-02');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(12,'utterance','gamma user message','{\"user_id\":\"alice\",\"evidence_id\":17}','2026-11-03','2026-11-03');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(13,'fact','bob alpha secret','{\"user_id\":\"bob\"}','2026-11-03','2026-11-03');
              INSERT INTO user_anchors VALUES('alice',1);
              INSERT INTO user_anchors VALUES('bob',2);
              INSERT INTO memory_concept_exact VALUES(3,'alpha');
              INSERT INTO memory_concept_exact VALUES(4,'beta');
              INSERT INTO memory_concept_exact VALUES(5,'gamma');
-             INSERT INTO edges VALUES(1,1,10,'asserted_fact','user_assertion');
-             INSERT INTO edges VALUES(2,1,11,'asserted_fact','user_assertion');
-             INSERT INTO edges VALUES(3,1,12,'spoke','user_utterance');
-             INSERT INTO edges VALUES(4,2,13,'asserted_fact','user_assertion');
-             INSERT INTO edges VALUES(5,10,3,'mentions','index');
-             INSERT INTO edges VALUES(6,11,3,'mentions','index');
-             INSERT INTO edges VALUES(7,11,4,'mentions','index');
-             INSERT INTO edges VALUES(8,12,5,'mentions','index');
-             INSERT INTO edges VALUES(9,13,3,'mentions','index');").unwrap();
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(1,1,10,'asserted_fact','user_assertion');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(2,1,11,'asserted_fact','user_assertion');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(3,1,12,'spoke','user_utterance');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(4,2,13,'asserted_fact','user_assertion');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(5,10,3,'mentions','index');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(6,11,3,'mentions','index');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(7,11,4,'mentions','index');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(8,12,5,'mentions','index');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(9,13,3,'mentions','index');").unwrap();
         drop(db);
         let memory = NativeMemory::new(file, "alice").unwrap();
         (dir, memory)
@@ -682,14 +824,14 @@ mod tests {
         let db = Connection::open(mem.file.as_path()).unwrap();
         db.execute_batch(
             "CREATE VIRTUAL TABLE memory_concept_fts USING fts5(canonical_text, tokenize='unicode61');
-             INSERT INTO nodes VALUES(6,'concept','alpha alpha','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(7,'concept','alpha long phrase','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(8,'concept','퇴근 후 식사','{}','2026-11-01','2026-11-01');
-             INSERT INTO nodes VALUES(20,'fact','alice exact','{\"user_id\":\"alice\"}','2026-11-03','2026-11-03');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(6,'concept','alpha alpha','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(7,'concept','alpha long phrase','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(8,'concept','퇴근 후 식사','{}','2026-11-01','2026-11-01');
+             INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at) VALUES(20,'fact','alice exact','{\"user_id\":\"alice\"}','2026-11-03','2026-11-03');
              INSERT INTO memory_concept_exact VALUES(6,'alpha alpha'),(7,'alpha long phrase'),(8,'퇴근 후 식사');
              UPDATE edges SET to_node_id=7 WHERE id=5;
              UPDATE edges SET to_node_id=6 WHERE id IN (6,9);
-             INSERT INTO edges VALUES(10,3,20,'mentions','index'),(11,12,8,'mentions','index');
+             INSERT INTO edges(id,from_node_id,to_node_id,relation,provenance) VALUES(10,3,20,'mentions','index'),(11,12,8,'mentions','index'),(12,1,20,'asserted_fact','user_assertion');
              INSERT INTO memory_concept_fts(rowid, canonical_text)
              SELECT node_id,canonical_text FROM memory_concept_exact;",
         )
@@ -719,10 +861,9 @@ mod tests {
         assert_eq!(node["nodes"][0]["node_id"], 10);
         let anchor = mem.search(&json!({"node_id":1})).unwrap();
         let expanded = anchor["nodes"].as_array().unwrap();
-        assert_eq!(expanded[0]["node_id"], 1);
-        assert_eq!(expanded[0]["node_type"], "anchor");
-        assert_eq!(expanded[0]["data"], "user_anchor::alice");
-        assert_eq!(expanded.len(), 4);
+        assert_eq!(expanded[0]["node_id"], 11);
+        assert_eq!(expanded[0]["node_type"], "fact");
+        assert_eq!(expanded.len(), 2);
         assert!(expanded
             .iter()
             .all(|n| n["node_id"] != 13 && n["node_id"] != 3 && n["node_id"] != 2));
@@ -763,5 +904,105 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+    #[test]
+    fn working_graph_merges_paths_and_expansion_without_exposing_graph_internals() {
+        let (_dir, mem) = sample();
+        let session = MemorySession::new(mem.clone());
+        session.search(&json!({"query":"alpha"})).unwrap();
+        let initial = session.graph().unwrap().snapshot();
+        assert_eq!(initial["edges"].as_array().unwrap().len(), 2);
+        assert_eq!(initial["expanded_node_ids"], json!([]));
+        session.search(&json!({"node_id":10})).unwrap();
+        session.search(&json!({"query":"alpha"})).unwrap();
+        let graph = session.graph().unwrap();
+        let raw = graph.snapshot();
+        assert_eq!(raw["nodes"].as_array().unwrap().len(), 4); // two facts, anchor, concept
+        assert_eq!(raw["edges"].as_array().unwrap().len(), 3);
+        assert_eq!(raw["expanded_node_ids"], json!([10]));
+        assert!(raw["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["type"] == "concept"));
+        let model = graph.model_snapshot();
+        assert_eq!(model["nodes"].as_array().unwrap().len(), 2);
+        for node in model["nodes"].as_array().unwrap() {
+            assert_eq!(node["node_type"], "fact");
+            assert_eq!(node["provenance"], json!(["user_assertion"]));
+            assert!(node.get("payload").is_none());
+            assert!(node.get("occurrence_count").is_none());
+        }
+        let before = session.graph().unwrap().snapshot();
+        assert!(session.search(&json!({"node_id":13})).is_err());
+        assert_eq!(session.graph().unwrap().snapshot(), before);
+        assert!(!MemorySession::new(mem).graph().unwrap().has_memories());
+    }
+    #[test]
+    fn automatic_recall_treats_operators_and_punctuation_as_user_text() {
+        let (_dir, mem) = sample();
+        let session = MemorySession::new(mem);
+        assert!(session.auto_recall("alpha AND NOT beta").unwrap());
+        assert_eq!(
+            session.graph().unwrap().model_snapshot()["nodes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(session.auto_recall("alpha ( !").unwrap());
+        assert!(session.auto_recall("alpha \\\"quote").unwrap());
+        assert!(!session.auto_recall("no-matching-concept").unwrap());
+        assert!(session.auto_recall(" ").is_err());
+    }
+    #[test]
+    fn anchor_context_ranks_repeated_facts_and_excludes_utterances() {
+        let (_dir, mem) = sample();
+        let db = Connection::open(mem.file.as_path()).unwrap();
+        db.execute("UPDATE nodes SET occurrence_count=9 WHERE id=10", [])
+            .unwrap();
+        let session = MemorySession::new(mem);
+        let result = session.search(&json!({"node_id":1})).unwrap();
+        assert_eq!(result["nodes"][0]["node_id"], 10);
+        assert_eq!(result["nodes"][1]["node_id"], 11);
+        assert_eq!(result["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            session.graph().unwrap().snapshot()["expanded_node_ids"],
+            json!([1])
+        );
+    }
+    #[test]
+    fn paths_and_provenance_cannot_cross_another_users_nodes() {
+        let (_dir, mem) = sample();
+        let db = Connection::open(mem.file.as_path()).unwrap();
+        db.execute_batch(
+            "INSERT INTO nodes(id,node_type,canonical_text,payload_json,created_at,last_seen_at)
+            VALUES(14,'fact','alice orphan','{\"user_id\":\"alice\"}','t','t'),
+                  (15,'concept','orphan','{}','t','t');
+            INSERT INTO memory_concept_exact VALUES(15,'orphan');
+            INSERT INTO edges VALUES(10,10,13,'derived_fact','bob-private','t'),
+                                    (11,14,15,'mentions','index','t'),
+                                    (12,15,13,'mentions','index','t');",
+        )
+        .unwrap();
+        let session = MemorySession::new(mem.clone());
+        session.search(&json!({"node_id":10})).unwrap();
+        assert!(!session
+            .graph()
+            .unwrap()
+            .snapshot()
+            .to_string()
+            .contains("bob"));
+        assert_eq!(
+            session.search(&json!({"query":"orphan"})).unwrap(),
+            json!({"nodes":[]})
+        );
+        db.execute("UPDATE nodes SET payload_json='{}' WHERE id=1", [])
+            .unwrap();
+        let before = session.graph().unwrap().snapshot();
+        assert!(session.search(&json!({"query":"alpha"})).is_err());
+        assert_eq!(session.graph().unwrap().snapshot(), before);
+        assert!(mem.search(&json!({"node_id":1})).is_err());
+        assert!(mem.search(&json!({"limit":5})).is_err());
     }
 }

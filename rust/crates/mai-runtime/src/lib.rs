@@ -13,6 +13,7 @@ mod sentence_breaker;
 pub mod supervisor;
 pub mod terminal;
 pub mod terminal_sessions;
+pub mod working_memory;
 pub mod workspace_route;
 pub mod workspace_tools;
 use serde::{Deserialize, Serialize};

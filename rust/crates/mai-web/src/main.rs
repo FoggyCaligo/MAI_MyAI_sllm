@@ -16,7 +16,7 @@ use mai_runtime::{
     memory_postprocess::{
         CompletedTurn, FactExtractor, LlamaFactExtractor, MemoryPipeline, MemoryUpdate,
     },
-    native_memory::{register_memory_search, NativeMemory},
+    native_memory::{register_memory_session, MemorySession, NativeMemory},
     native_memory_write::FactWriter,
     native_tools::register_basics,
     supervisor::{ModelSupervisor, PhysicalRam, Policy},
@@ -65,6 +65,14 @@ fn memory_write_enabled(setting: Option<&str>) -> Result<bool, String> {
     }
 }
 
+fn memory_auto_recall_enabled(setting: Option<&str>) -> Result<bool, String> {
+    match setting.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("0" | "false" | "off") => Ok(false),
+        Some("1" | "true" | "on") => Ok(true),
+        _ => Err("MAI_RUST_MEMORY_AUTO_RECALL must be 1/true/on or 0/false/off".into()),
+    }
+}
+
 fn new_token() -> String {
     Uuid::new_v4().to_string()
 }
@@ -85,6 +93,7 @@ struct Config {
     memory_db: Option<PathBuf>,
     segment_db: Option<PathBuf>,
     memory_write: bool,
+    memory_auto_recall: bool,
 }
 struct PreAuth {
     until: Instant,
@@ -146,6 +155,9 @@ impl App {
             })
         {
             return Err("invalid or colliding OWNER_USERS user_id/db_id".into());
+        }
+        if config.memory_auto_recall && config.memory_db.is_none() {
+            return Err("MAI_RUST_MEMORY_DB_PATH required for automatic recall".into());
         }
         if config.memory_write {
             let owner = users
@@ -688,77 +700,93 @@ async fn run_job(request: RunJob) {
     };
     let (tx, mut rx) = mpsc::channel(128);
     let memory_model = config.clone();
-    let task = async {
-        let _model_guard = app.supervisor.acquire(&selected, &cancel).await?;
-        let model = LlamaCpp::new(config).map_err(|err| err.to_string())?;
-        let mut tools = Registry::new();
-        register_basics(&mut tools)?;
-        // The stable Python db_id is the memory owner, not the login name.
-        // Search always opens a read-only connection, even when postprocessing
-        // writes are explicitly enabled via a separate configuration flag.
-        if let Some(path) = &app.config.memory_db {
-            let memory = NativeMemory::new(path, memory_user.clone())?;
-            register_memory_search(&mut tools, memory)?;
-        }
-        if let (Some(workspace), Some(scope)) = (&app.workspace, &tools_scope) {
-            let limited = workspace.scoped_to_run(&scope.scratch_path()?)?;
-            register_workspace_reads(&mut tools, &limited)?;
-        }
-        if let Some(scope) = &tools_scope {
-            register_run_file_tools(&mut tools, scope)?;
-            if let Some(manager) = &active_sessions {
-                register_terminal_sessions(&mut tools, manager.clone(), cancel.clone())?;
+    let mut automatic_recall = false;
+    let outcome = {
+        let task = async {
+            let _model_guard = app.supervisor.acquire(&selected, &cancel).await?;
+            let mut model = LlamaCpp::new(config).map_err(|err| err.to_string())?;
+            let mut tools = Registry::new();
+            register_basics(&mut tools)?;
+            // The stable Python db_id is the memory owner, not the login name.
+            // Search always opens a read-only connection, even when postprocessing
+            // writes are explicitly enabled via a separate configuration flag.
+            if let Some(path) = &app.config.memory_db {
+                let memory = MemorySession::new(NativeMemory::new(path, memory_user.clone())?);
+                if app.config.memory_auto_recall {
+                    let reader = memory.clone();
+                    let text = message.clone();
+                    automatic_recall =
+                        tokio::task::spawn_blocking(move || reader.auto_recall(&text))
+                            .await
+                            .map_err(|e| format!("automatic memory recall worker: {e}"))??;
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                }
+                register_memory_session(&mut tools, memory.clone())?;
+                model = model.with_memory(memory)?;
             }
-        }
-        register_switch(&mut tools, route.clone())?;
-        for name in [
-            "file_list",
-            "file_search",
-            "document_read",
-            "code_read",
-            "code_search",
-            "code_edit",
-            "file_write",
-            "file_delete",
-            "file_move",
-            "file_copy",
-            "terminal_run",
-        ] {
-            if let Some(tool) = tools.take(name) {
-                tools.register(route_tool(tool, route.clone()))?;
+            if let (Some(workspace), Some(scope)) = (&app.workspace, &tools_scope) {
+                let limited = workspace.scoped_to_run(&scope.scratch_path()?)?;
+                register_workspace_reads(&mut tools, &limited)?;
             }
-        }
-        let mut engine =
-            Engine::new(model, tools, Duration::from_secs(500)).map_err(|err| err.to_string())?;
-        engine
-            .run_with_history(&message, &previous, &cancel, &tx)
-            .await
-            .map_err(|err| format!("{err:?}"))
-    };
-    tokio::pin!(task);
-    let outcome = loop {
-        tokio::select! {
-            result=&mut task=>{
-                break result;
+            if let Some(scope) = &tools_scope {
+                register_run_file_tools(&mut tools, scope)?;
+                if let Some(manager) = &active_sessions {
+                    register_terminal_sessions(&mut tools, manager.clone(), cancel.clone())?;
+                }
             }
-            event=rx.recv()=>{
-                if let Some(event)=event {
-                    let mut data=app.data.lock().await;
-                    if let Some(job)=data.jobs.get_mut(&id) {
-                        match event {
-                            Event::Round{number,..}=>job.round=Some(number),
-                            Event::Tool{name,ok,result}=>job.tools.push(json!({
-                                "name":name,"arguments":{},"ok":ok,
-                                "error_type":if ok {Value::Null}else{json!("ToolError")},
-                                "result":result.to_string(),
-                            })),
-                            _=>{}
+            register_switch(&mut tools, route.clone())?;
+            for name in [
+                "file_list",
+                "file_search",
+                "document_read",
+                "code_read",
+                "code_search",
+                "code_edit",
+                "file_write",
+                "file_delete",
+                "file_move",
+                "file_copy",
+                "terminal_run",
+            ] {
+                if let Some(tool) = tools.take(name) {
+                    tools.register(route_tool(tool, route.clone()))?;
+                }
+            }
+            let mut engine = Engine::new(model, tools, Duration::from_secs(500))
+                .map_err(|err| err.to_string())?;
+            engine
+                .run_with_history(&message, &previous, &cancel, &tx)
+                .await
+                .map_err(|err| format!("{err:?}"))
+        };
+        tokio::pin!(task);
+        let outcome = loop {
+            tokio::select! {
+                result=&mut task=>{
+                    break result;
+                }
+                event=rx.recv()=>{
+                    if let Some(event)=event {
+                        let mut data=app.data.lock().await;
+                        if let Some(job)=data.jobs.get_mut(&id) {
+                            match event {
+                                Event::Round{number,..}=>job.round=Some(number),
+                                Event::Tool{name,ok,result}=>job.tools.push(json!({
+                                    "name":name,"arguments":{},"ok":ok,
+                                    "error_type":if ok {Value::Null}else{json!("ToolError")},
+                                    "result":result.to_string(),
+                                })),
+                                _=>{}
+                            }
+                            job.updated=now();
                         }
-                        job.updated=now();
                     }
                 }
             }
-        }
+        };
+        outcome
     };
     // Wait for every in-flight blocking file operation before sealing and
     // deleting this run's scratch. Late queued operations observe the closed run.
@@ -812,7 +840,7 @@ async fn run_job(request: RunJob) {
         if app.config.memory_write {
             match CompletedTurn::from_outcome(&message, &previous, &result) {
                 Ok(turn) => {
-                    pending_memory = Some(turn);
+                    pending_memory = Some(turn.with_automatic_recall(automatic_recall));
                     job.memory_update = Some(json!({"status":"pending"}));
                 }
                 Err(error) => job.memory_update = Some(json!({"status":"failed","error":error})),
@@ -1021,6 +1049,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory_db: env::var_os("MAI_RUST_MEMORY_DB_PATH").map(PathBuf::from),
         segment_db: env::var_os("MAI_RUST_SEGMENT_DB_PATH").map(PathBuf::from),
         memory_write: memory_write_enabled(env::var("MAI_RUST_MEMORY_WRITE").ok().as_deref())?,
+        memory_auto_recall: memory_auto_recall_enabled(
+            env::var("MAI_RUST_MEMORY_AUTO_RECALL").ok().as_deref(),
+        )?,
         // All accounts accepted by this preview are OWNER_USERS owners.
         // Default on; 0/false/off explicitly disables terminal execution.
         enable_terminal: owner_terminal_enabled(
@@ -1055,6 +1086,7 @@ mod tests {
                     memory_db: None,
                     segment_db: None,
                     memory_write: false,
+                    memory_auto_recall: false,
                 },
                 vec![User {
                     user_id: "owner".into(),
@@ -1084,6 +1116,7 @@ mod tests {
             memory_db: None,
             segment_db: None,
             memory_write: false,
+            memory_auto_recall: false,
         };
         let app = App::new(config, vec![]).expect("owner workspace fallback");
         assert!(app.workspace.is_some());

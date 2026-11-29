@@ -2,7 +2,10 @@
 //! Deliberately uses the existing llama.cpp HTTP process, not libllama FFI.
 //! The selected model MUST be loaded by the future ModelSupervisor first.
 //! Non-streaming initial integration; token streaming comes later.
-use crate::{BoxFuture, Call, Message, Model, ModelStep, Role, ToolSchema};
+use crate::{
+    native_memory::MemorySession, working_memory::TEMPORAL_PRECEDENCE, BoxFuture, Call, Message,
+    Model, ModelStep, Role, ToolSchema,
+};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -22,6 +25,7 @@ pub struct LlamaCpp {
     consumed: usize,
     pending: Vec<(String, String)>,
     turn_index: u64,
+    memory: Option<MemorySession>,
 }
 
 impl LlamaCpp {
@@ -51,7 +55,18 @@ impl LlamaCpp {
             consumed: 0,
             pending: vec![],
             turn_index: 0,
+            memory: None,
         })
+    }
+
+    /// Attach only a fresh, authenticated run's memory session. The structured
+    /// extraction path remains independent and never receives recalled data.
+    pub fn with_memory(mut self, memory: MemorySession) -> Result<Self, String> {
+        if self.consumed != 0 {
+            return Err("attach memory before starting inference".into());
+        }
+        self.memory = Some(memory);
+        Ok(self)
     }
 
     async fn send(&self, body: &Value) -> Result<Value, String> {
@@ -184,9 +199,20 @@ impl LlamaCpp {
                 })
             })
             .collect();
+        let mut messages = Vec::new();
+        if let Some(memory) = &self.memory {
+            messages.push(json!({"role":"system","content":TEMPORAL_PRECEDENCE}));
+            let graph = memory.graph()?;
+            if graph.has_memories() {
+                messages.push(json!({"role":"system","content":json!({
+                    "kind":"historical_memory_data", "working_memory":graph.model_snapshot()
+                }).to_string()}));
+            }
+        }
+        messages.extend(self.wire.iter().cloned());
         let body = json!({
             "model": self.config.model,
-            "messages": self.wire,
+            "messages": messages,
             "tools": tools,
             "stream":false,
             "cache_prompt":true,

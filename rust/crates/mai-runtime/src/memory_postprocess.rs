@@ -18,6 +18,7 @@ pub struct CompletedTurn {
     pub previous_assistant_message: Option<String>,
     pub final_answer: String,
     tools: Vec<ToolResult>,
+    automatic_recall: bool,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +57,14 @@ impl CompletedTurn {
                 .map(|m| m.content.clone()),
             final_answer: outcome.answer.clone(),
             tools,
+            automatic_recall: false,
         })
+    }
+    /// Automatic recall is not a tool execution and must not be fabricated as
+    /// one. Track admission separately without copying recalled data to evidence.
+    pub fn with_automatic_recall(mut self, found: bool) -> Self {
+        self.automatic_recall = found;
+        self
     }
     fn extraction_payload(&self) -> Value {
         json!({"latest_user_message":self.user_text,"previous_assistant_message":self.previous_assistant_message,
@@ -64,7 +72,7 @@ impl CompletedTurn {
             .filter(|t|t.ok && t.name!="memory_search").map(|t|t.result.to_string()).collect::<Vec<_>>()})
     }
     fn used_recall(&self) -> bool {
-        self.tools.iter().any(|t| t.ok && t.name == "memory_search")
+        self.automatic_recall || self.tools.iter().any(|t| t.ok && t.name == "memory_search")
     }
 }
 
@@ -341,6 +349,28 @@ mod tests {
                 }
             }
             assert_eq!(evidence_count(&pipeline), i64::from(!expected_skipped));
+        }
+    }
+    #[tokio::test]
+    async fn automatic_recall_uses_same_admission_without_becoming_new_evidence() {
+        for (found, facts, skipped) in [
+            (true, Ok(vec![]), true),
+            (true, Ok(vec!["새 사실".into()]), false),
+            (true, Err("extraction failed".into()), false),
+            (false, Ok(vec![]), false),
+        ] {
+            let (_dir, pipeline) = fixture();
+            let turn = turn(vec![]).with_automatic_recall(found);
+            assert_eq!(
+                turn.extraction_payload()["successful_tool_results"],
+                json!([])
+            );
+            let result = pipeline
+                .process(turn, &mut FixedExtractor(facts), &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(matches!(result, MemoryUpdate::SkippedRecall), skipped);
+            assert_eq!(evidence_count(&pipeline), i64::from(!skipped));
         }
     }
     #[tokio::test(start_paused = true)]

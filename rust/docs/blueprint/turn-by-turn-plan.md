@@ -240,7 +240,7 @@
 - [x] 작업 중 인증된 user_id로 검색 결과 제한, 다른 사용자 Fact와 Concept ID 직접 확장 거부.
 - [x] 쿼리 구문/상한/파라미터 검증, 없는 DB 생성 금지, read-only SQLite 회귀 테스트.
 - [x] Python의 정확 일치 우선·FTS5 BM25 어휘 후보 순위 구현. SQLite 테스트에서 Boolean 조건, 소유권, 결과 개수 제한, 한글 및 인용부호 입력을 검증.
-- [ ] 기존 Python의 anchor 경로 병합과 작업별 Working Graph 연동 및 전체 검색 결과 동등성 검증.
+- [x] anchor 경로 병합·작업별 Working Graph 연동 (Turn 15). 제한된 비교 corpus 및 HTTP 계약 검증 완료; 전체 설치 DB 동등성은 실기 검증 필요.
 - [x] 비동기 사실 추출/증거 수집/SQLite Transaction/저장 정책의 Rust 이식 (Turn 14 개발용 자동 저장 경로).
 - [x] Python과 같은 안정적인 db_id로 메모리 소유권 매핑 (Turn 14). 실제 배포 DB의 E2E는 별도 필요.
 
@@ -270,3 +270,18 @@
 - [ ] 동일 DB의 Python/Rust 동시 사용, WAL 강제 종료 후 복구 및 성능·메모리 benchmark.
 
 - 검증: Linux `cargo test --workspace --locked` 117개 통과(원본 분절 입력 131건 비교 포함). `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` 통과.
+
+## Turn 15 — Working Graph·선택적 자동 회상 연결 (2026-11-30)
+
+- [x] 요청별 `MemorySession`/`WorkingGraph`: 검색 순서와 ID 기반 중복 병합, 내부 관계 및 확장 완료 ID 보존.
+- [x] anchor까지의 경로를 검색 결과에 병합하고, 한 단계 확장의 각 노드·경로에서 `db_id` 소유권 재검증. 공유 Concept을 통한 다른 계정 유출 차단.
+- [x] anchor 문맥을 Python과 같은 출현 횟수 우선 Fact 5개로 정렬. 모델 결과에서 anchor/Concept/그래프 내부 정보 제외.
+- [x] 누적 기억을 다음 llama.cpp 호출에 전달하고 새 사용자 턴에서 초기화. 현재 발언 우선·`created_at` 충돌 정책 이식.
+- [x] `MAI_RUST_MEMORY_AUTO_RECALL` 명시 설정으로 대화 시작 시 어휘 회상 연결. Python 대화 진입점의 현 동작에 맞춰 기본값은 비활성 유지.
+- [x] 자동 회상의 사용자 원문을 Boolean 구문으로 해석하지 않음. 실제 회상 유무를 별도로 승인에 전달하고 회상 내용은 새로운 도구 증거에서 제외.
+- [x] 하나의 읽기 스냅샷으로 검색/확장. 시간 초과 뒤 늦게 끝난 조회는 Working Graph에 병합하지 않음.
+- [x] 보존한 Python WorkingGraph로 생성한 3단계 그래프/모델 스냅샷 및 시점 우선 정책 비교. HTTP 다중 도구 라운드·계정/턴 격리·자동 회상/실패/저장 승인 검증.
+- [x] 기준선 테스트에서 발생한 Client 워커 재시작 파일 잠금 경합 수정. 복제된 파일 핸들이 남아 있어도 소유 guard 종료 시 잠금을 해제하는 회귀 테스트.
+- 검증: Linux `cargo test --workspace --locked` **127개 통과**, 포맷 및 Clippy 경고 0. 실제 모델·GPU·Windows PC 통합은 검증하지 않았다.
+- 의도된 차이: Python의 일반 문장 자동 회상 API는 Boolean 파서를 호출하지만, 새 Rust 자동 회상은 원문을 어휘 데이터로만 처리한다. 검색/경로는 모든 노드의 소유권을 검사한다. 명시적 Boolean 검색 계약과 기본 자동 회상 비활성은 유지한다.
+- 다음 입력 조건: 이 커밋을 기준으로 실제 GGUF/테스트 DB에서 회상·추출 품질과 컨텍스트 크기를 확인한 뒤, Windows UI E2E·대형 그래프 성능·동시 DB 사용·중단 복구를 이어서 검증한다. 프로덕션 전환이나 `dev` 병합은 아직 수행하지 않는다.
