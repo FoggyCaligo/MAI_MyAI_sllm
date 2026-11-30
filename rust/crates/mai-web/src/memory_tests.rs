@@ -699,3 +699,158 @@ async fn failed_chat_or_completion_storage_never_starts_memory_postprocessing() 
         server.abort();
     }
 }
+
+#[derive(Clone)]
+struct RestartPeer {
+    id: String,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+    chat: PathBuf,
+    workspace: PathBuf,
+}
+async fn restart_peer(
+    State(peer): State<RestartPeer>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if action == "handoff" && body["completed"] == true {
+        let db = Connection::open(&peer.chat).unwrap();
+        let snapshot: String = db
+            .query_row(
+                "SELECT snapshot FROM rust_chat_jobs WHERE id=?1",
+                [body["run_id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&snapshot).unwrap()["status"],
+            "completed"
+        );
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM web_chat_messages WHERE role='assistant'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            std::fs::read_dir(peer.workspace.join("tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+    let reply = match action.as_str() {
+        "status" => json!({"manager_id":peer.id}),
+        "restart" => {
+            json!({"status":"accepted","request_id":uuid::Uuid::new_v4().to_string(),"update":body["update"],"result_confirmed":false})
+        }
+        _ => json!({"status":"ok"}),
+    };
+    peer.events.lock().await.push((action, body));
+    Json(reply)
+}
+#[tokio::test]
+async fn restart_handoff_requires_stored_answer_completed_job_and_scratch_cleanup() {
+    for mode in ["success", "answer-failure", "completion-failure", "trial"] {
+        let (dir, mut app, fake, model_server) = fixture(false, r#"{"facts":[]}"#).await;
+        let chat = dir.path().join("chat.db");
+        app.store = Some(Arc::new(store::Store::open(&chat).unwrap()));
+        app.assets = Arc::new(
+            assets::Assets::new(
+                Some(dir.path().join("uploads")),
+                assets::VoiceConfig::default(),
+            )
+            .unwrap(),
+        );
+        let workspace = dir.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        app.workspace = Some(Workspace::new(&workspace).unwrap());
+        let events = Arc::new(Mutex::new(vec![]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let connection = mai_web::lifecycle::protocol::Connection {
+            version: 1,
+            url: format!("http://{}/native/{id}/", listener.local_addr().unwrap()),
+            secret: "a".repeat(64),
+            instance: uuid::Uuid::new_v4().to_string(),
+            manager_id: id.clone(),
+        };
+        Arc::get_mut(&mut app.config).unwrap().manager =
+            Some(mai_web::lifecycle::client::Client::new(connection).unwrap());
+        let peer = RestartPeer {
+            id: id.clone(),
+            events: events.clone(),
+            chat: chat.clone(),
+            workspace,
+        };
+        let router = Router::new()
+            .nest(
+                &format!("/native/{id}"),
+                Router::new().route("/{action}", post(restart_peer)),
+            )
+            .with_state(peer);
+        let peer_server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let db = Connection::open(&chat).unwrap();
+        match mode {
+            "answer-failure" => db.execute_batch("CREATE TRIGGER reject_answer BEFORE INSERT ON web_chat_messages WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap(),
+            "completion-failure" => db.execute_batch("CREATE TRIGGER reject_completion BEFORE UPDATE ON rust_chat_jobs WHEN json_extract(NEW.snapshot,'$.status')='completed' BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap(),
+            "trial" => Arc::get_mut(&mut app.users).unwrap()[0].trial=true,
+            _ => {}
+        }
+        if mode != "trial" {
+            fake.script.lock().await.extend([
+                tool_response("tool_manual", json!({"tools":["restart"]})),
+                tool_response("restart", json!({"update":false})),
+            ]);
+        }
+        let job = submit_text(&app, "작업을 저장하고 재시작해줘").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = {
+                    let data = app.data.lock().await;
+                    matches!(data.jobs[&job].status.as_str(), "completed" | "failed")
+                };
+                if done
+                    && app.active_runs.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && (mode == "trial"
+                        || !events
+                            .lock()
+                            .await
+                            .iter()
+                            .all(|(name, _)| name != "handoff" && name != "cancel-run"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let events = events.lock().await;
+        match mode {
+            "success" => assert!(events
+                .iter()
+                .any(|(name, body)| name == "handoff" && body["completed"] == true)),
+            "trial" => {
+                assert!(events.is_empty());
+                assert!(!fake.calls.lock().await[0]["messages"]
+                    .to_string()
+                    .contains("Restart this MAI host"));
+            }
+            _ => {
+                assert!(!events
+                    .iter()
+                    .any(|(name, body)| name == "handoff" && body["completed"] == true));
+                assert!(events
+                    .iter()
+                    .any(|(name, _)| name == "cancel-run" || name == "handoff"));
+                assert_eq!(app.data.lock().await.jobs[&job].status, "failed");
+            }
+        }
+        peer_server.abort();
+        model_server.abort();
+    }
+}

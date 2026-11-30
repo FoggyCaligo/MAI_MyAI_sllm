@@ -33,6 +33,9 @@ case "$mai_action" in
       mai_resume=(--resume)
     done
     ;;
+  install|install-model|resolve-runtime|update-runtime)
+    exec cargo run --release --locked --manifest-path "$mai_repo_root/rust/Cargo.toml" -p mai-web --bin mai-manager -- "$mai_action" --root "$mai_repo_root" "$@"
+    ;;
   check|init-memory)
     command -v cargo >/dev/null || { echo 'Rust cargo가 필요합니다.' >&2; exit 127; }
     exec cargo run --release --locked --manifest-path "$mai_repo_root/rust/Cargo.toml" -p mai-web --bin mai-web -- --root "$mai_repo_root" "--$mai_action" "$@"
@@ -40,5 +43,5 @@ case "$mai_action" in
   test)
     exec cargo test --workspace --locked --manifest-path "$mai_repo_root/rust/Cargo.toml" "$@"
     ;;
-  *) echo '사용법: ./mai.sh start [--external-llama] | restart | update | stop | status | check | init-memory | test' >&2; exit 2 ;;
+  *) echo '사용법: ./mai.sh start [--external-llama] | restart | update | stop | status | install [--model ornith|gemma] | install-model | resolve-runtime | update-runtime | check | init-memory | test' >&2; exit 2 ;;
 esac

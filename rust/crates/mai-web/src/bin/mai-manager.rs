@@ -14,6 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut external = false;
     let mut resume = false;
     let mut update = false;
+    let mut model = "ornith".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--root" => root = Some(PathBuf::from(args.next().ok_or("root directory required")?)),
@@ -25,11 +26,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--external-llama" => external = true,
             "--resume" => resume = true,
             "--update" => update = true,
+            "--model" => model = args.next().ok_or("--model requires ornith or gemma")?,
             _ => return Err("unknown native manager argument".into()),
         }
     }
     let root = std::fs::canonicalize(root.ok_or("--root is required")?)?;
     match action.as_str() {
+        "install" | "install-model" | "resolve-runtime" | "update-runtime" => {
+            let settings = mai_web::configuration::RawSettings::load(&root, std::env::vars())?;
+            let shutdown = owned_processes::signals()?;
+            let operation = async {
+                match action.as_str() {
+                    "resolve-runtime" => mai_web::install::resolve_manifest(&settings).await,
+                    "update-runtime" => mai_web::install::install_runtime(&settings, true).await,
+                    "install-model" => mai_web::install::install_model(&settings, &model).await,
+                    _ => {
+                        mai_web::install::install_runtime(&settings, false).await?;
+                        mai_web::install::install_model(&settings, &model).await
+                    }
+                }
+            };
+            tokio::select! {_=shutdown.cancelled()=>return Err("asset installation cancelled".into()),result=operation=>result?}
+        }
         "stage" => manager::stage(&root, &directory.ok_or("--directory is required")?).await?,
         "supervise" => {
             let stage = manager::load_stage()?;

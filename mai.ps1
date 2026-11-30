@@ -1,6 +1,7 @@
 ﻿param(
-    [ValidateSet('start','restart','update','stop','status','check','init-memory','test')][string]$Action='start',
-    [switch]$ExternalLlama
+    [ValidateSet('start','restart','update','stop','status','install','install-model','resolve-runtime','update-runtime','check','init-memory','test')][string]$Action='start',
+    [switch]$ExternalLlama,
+    [ValidateSet('ornith','gemma')][string]$Model='ornith'
 )
 $ErrorActionPreference='Stop'
 $manifest=Join-Path $PSScriptRoot 'rust/Cargo.toml'
@@ -20,6 +21,7 @@ try {
         exit $LASTEXITCODE
     }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust cargo가 필요합니다.' }
+    if ($Action -in @('install','install-model','resolve-runtime','update-runtime')) { & cargo run --release --locked --manifest-path $manifest -p mai-web --bin mai-manager -- $Action --root $PSScriptRoot --model $Model; exit $LASTEXITCODE }
     if ($Action -eq 'test') { & cargo test --workspace --locked --manifest-path $manifest; exit $LASTEXITCODE }
     if ($Action -in @('check','init-memory')) { & cargo run --release --locked --manifest-path $manifest -p mai-web --bin mai-web -- --root $PSScriptRoot "--$Action"; exit $LASTEXITCODE }
     & cargo build --release --locked --manifest-path $manifest -p mai-web --bins

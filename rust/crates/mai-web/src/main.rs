@@ -1352,13 +1352,14 @@ async fn run_job(request: RunJob) {
         }
     }
     if let Some(guard) = &mut restart_guard {
-        let completed = app
-            .data
-            .lock()
-            .await
-            .jobs
-            .get(&id)
-            .is_some_and(|j| j.status == "completed");
+        let completed = app.data.lock().await.jobs.get(&id).is_some_and(|j| {
+            j.status == "completed"
+                && !cancel.is_cancelled()
+                && !j
+                    .memory_update
+                    .as_ref()
+                    .is_some_and(|m| matches!(m["status"].as_str(), Some("failed" | "pending")))
+        });
         let update = match guard.finish(completed).await {
             Ok(value) => value,
             Err(error) => Some(json!({"status":"failed","error":error,"result_confirmed":false})),

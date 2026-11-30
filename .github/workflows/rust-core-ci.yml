@@ -33,6 +33,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Bash launcher syntax
+        shell: bash
+        run: |
+          bash -n mai.sh
+          bash -n rust/crates/mai-web/bootstrap/remote-agent-linux.sh
+      - name: PowerShell launcher syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($path in @('mai.ps1','rust/crates/mai-web/bootstrap/remote-agent.ps1')) {
+            $tokens=$null; $parseErrors=$null
+            [Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
       - name: Format check
         working-directory: rust
         run: cargo fmt --all -- --check

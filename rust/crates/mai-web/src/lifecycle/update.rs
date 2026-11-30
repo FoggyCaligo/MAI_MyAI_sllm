@@ -79,6 +79,20 @@ async fn no_collisions(root: &Path, target: &str) -> Result<(), String> {
                 "incoming tracked path collides with a local file: {path}"
             ));
         }
+        let mut parent = root.join(path);
+        while let Some(next) = parent.parent() {
+            if next == root {
+                break;
+            }
+            if let Ok(metadata) = std::fs::symlink_metadata(next) {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(format!(
+                        "incoming tracked path has a conflicting local parent: {path}"
+                    ));
+                }
+            }
+            parent = next.to_path_buf();
+        }
     }
     Ok(())
 }
@@ -130,4 +144,129 @@ pub async fn build(root: &Path, stage: &super::protocol::Stage) -> Result<(), St
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dunce::canonicalize(root).unwrap())
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+    fn commit(root: &Path, message: &str) {
+        run(root, &["add", "--all"]);
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=Native Tests",
+                "-c",
+                "user.email=native@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                message,
+            ],
+        );
+    }
+    fn repos() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        let local = temp.path().join("local");
+        std::fs::create_dir(&origin).unwrap();
+        run(&origin, &["init", "--initial-branch=dev"]);
+        std::fs::write(origin.join("tracked"), "before").unwrap();
+        std::fs::write(origin.join(".gitignore"), "/incoming\n/blocked\n").unwrap();
+        commit(&origin, "initial");
+        run(&origin, &["branch", "main"]);
+        let before = run(&origin, &["rev-parse", "HEAD"]);
+        run(
+            temp.path(),
+            &["clone", origin.to_str().unwrap(), local.to_str().unwrap()],
+        );
+        (temp, origin, local, before)
+    }
+    #[tokio::test]
+    async fn update_is_pinned_fast_forward_and_preserves_main() {
+        let (_temp, origin, local, before) = repos();
+        std::fs::write(origin.join("tracked"), "after").unwrap();
+        commit(&origin, "next");
+        let plan = preflight(&local).await.unwrap();
+        assert_eq!(plan.before, before);
+        assert_eq!(
+            std::fs::read_to_string(local.join("tracked")).unwrap(),
+            "before"
+        );
+        apply(&local, &plan).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(local.join("tracked")).unwrap(),
+            "after"
+        );
+        assert_eq!(run(&local, &["rev-parse", "origin/main"]), before);
+        run(&local, &["switch", "--create", "main", "origin/main"]);
+        assert!(preflight(&local).await.is_err());
+        assert_eq!(run(&local, &["rev-parse", "HEAD"]), before);
+    }
+    #[tokio::test]
+    async fn local_edits_collisions_and_changed_head_are_never_overwritten() {
+        let (_temp, origin, local, before) = repos();
+        std::fs::write(origin.join("tracked"), "after").unwrap();
+        commit(&origin, "next");
+        let plan = preflight(&local).await.unwrap();
+        std::fs::write(local.join("tracked"), "my edit").unwrap();
+        assert!(apply(&local, &plan).await.is_err());
+        assert_eq!(run(&local, &["rev-parse", "HEAD"]), before);
+        assert_eq!(
+            std::fs::read_to_string(local.join("tracked")).unwrap(),
+            "my edit"
+        );
+        run(&local, &["restore", "tracked"]);
+        std::fs::write(origin.join("incoming"), "new tracked").unwrap();
+        run(&origin, &["add", "-f", "incoming"]);
+        commit(&origin, "incoming");
+        std::fs::write(local.join("incoming"), "ignored user file").unwrap();
+        assert!(preflight(&local).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(local.join("incoming")).unwrap(),
+            "ignored user file"
+        );
+        std::fs::remove_file(local.join("incoming")).unwrap();
+        std::fs::create_dir(origin.join("blocked")).unwrap();
+        std::fs::write(origin.join("blocked/child"), "new child").unwrap();
+        run(&origin, &["add", "-f", "blocked/child"]);
+        commit(&origin, "nested incoming");
+        std::fs::write(local.join("blocked"), "ignored parent file").unwrap();
+        assert!(preflight(&local).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(local.join("blocked")).unwrap(),
+            "ignored parent file"
+        );
+        std::fs::remove_file(local.join("blocked")).unwrap();
+        let plan = preflight(&local).await.unwrap();
+        std::fs::write(local.join("local-only"), "work").unwrap();
+        commit(&local, "local work");
+        assert!(apply(&local, &plan).await.is_err());
+        assert!(preflight(&local).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(local.join("local-only")).unwrap(),
+            "work"
+        );
+    }
 }
