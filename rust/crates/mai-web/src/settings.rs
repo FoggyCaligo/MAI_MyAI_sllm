@@ -638,7 +638,12 @@ mod tests {
         assert!(!loaded.config.resource_guard);
         assert_eq!(
             loaded.config.resource_telemetry.as_deref(),
-            Some(dir.path().join("MAI_MEMORY/gpu_ram_safety.jsonl").as_path())
+            Some(
+                loaded
+                    .base
+                    .join("MAI_MEMORY/gpu_ram_safety.jsonl")
+                    .as_path()
+            )
         );
         let mut enabled = env.clone();
         enabled.push(("LLAMACPP_MEMORY_GUARD_ENABLED".into(), "true".into()));
@@ -650,7 +655,7 @@ mod tests {
         assert!(loaded.config.resource_guard);
         assert_eq!(
             loaded.config.resource_telemetry.unwrap(),
-            dir.path().join("diagnostics/safety.jsonl")
+            loaded.base.join("diagnostics/safety.jsonl")
         );
         let mut invalid = env;
         invalid.push(("LLAMACPP_MEMORY_GUARD_ENABLED".into(), "maybe".into()));
