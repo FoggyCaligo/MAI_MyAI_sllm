@@ -1,8 +1,16 @@
-//! MAI Web API PREVIEW. Loopback only; not a production MAI replacement.
+//! Native MAI Web API. Loopback HTTP with explicitly configured HTTPS hosting.
 //! Existing HTML/JS is served unchanged from the preserved python/ tree.
+mod assets;
+mod gateway;
+mod hosting;
 #[cfg(test)]
 mod memory_tests;
 mod remote_hub;
+mod remote_ui;
+#[cfg(test)]
+mod replacement_tests;
+mod settings;
+mod store;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -84,6 +92,26 @@ struct User {
     user_id: String,
     user_pw: String,
     db_id: String,
+    #[serde(default)]
+    trial: bool,
+}
+fn validate_users(users: &[User]) -> Result<(), String> {
+    let logins: HashSet<_> = users.iter().map(|u| u.user_id.as_str()).collect();
+    let ids: HashSet<_> = users.iter().map(|u| u.db_id.as_str()).collect();
+    if logins.len() != users.len()
+        || ids.len() != users.len()
+        || users.iter().any(|u| {
+            u.user_id.is_empty()
+                || u.user_id != u.user_id.trim()
+                || u.db_id.is_empty()
+                || u.db_id != u.db_id.trim()
+                || u.user_pw.is_empty()
+                || (u.db_id != u.user_id && logins.contains(u.db_id.as_str()))
+        })
+    {
+        return Err("invalid or colliding account user_id/db_id".into());
+    }
+    Ok(())
 }
 #[derive(Clone)]
 struct Config {
@@ -99,6 +127,16 @@ struct Config {
     memory_write: bool,
     memory_auto_recall: bool,
     aside: Option<AsideConfig>,
+    chat_db: Option<PathBuf>,
+    login_db: Option<PathBuf>,
+    upload_root: Option<PathBuf>,
+    voice: assets::VoiceConfig,
+    remote_binaries: HashMap<String, PathBuf>,
+    history_limit: usize,
+    model_timeout: Duration,
+    inline_tool_chars: usize,
+    guard_limits: (usize, usize),
+    resource_minimums: (u64, u64),
 }
 struct PreAuth {
     until: Instant,
@@ -106,6 +144,7 @@ struct PreAuth {
 }
 struct Job {
     owner: String,
+    session: String,
     status: String,
     created: f64,
     updated: f64,
@@ -128,8 +167,13 @@ impl Job {
                     self.stream_progress = None;
                 }
             }
-            Event::Tool { name, ok, result } => self.tools.push(json!({
-                "name":name,"arguments":{},"ok":ok,
+            Event::Tool {
+                name,
+                arguments,
+                ok,
+                result,
+            } => self.tools.push(json!({
+                "name":name,"arguments":arguments,"ok":ok,
                 "error_type":if ok {Value::Null}else{json!("ToolError")},
                 "result":result.to_string(),
             })),
@@ -163,11 +207,15 @@ impl Job {
 struct Data {
     preauth: HashMap<String, PreAuth>,
     sessions: HashMap<String, String>, // auth bearer => user id
+    session_seen: HashMap<String, Instant>,
     jobs: HashMap<String, Job>,
     history: HashMap<(String, String), Vec<Value>>,
 }
 #[derive(Clone)]
 struct App {
+    store: Option<Arc<store::Store>>,
+    login_limiter: Option<Arc<store::LoginLimiter>>,
+    assets: Arc<assets::Assets>,
     supervisor: Arc<ModelSupervisor>,
     remote: Arc<RemoteHub>,
     workspace: Option<Workspace>,
@@ -179,24 +227,16 @@ struct App {
 }
 impl App {
     fn new(config: Config, users: Vec<User>) -> Result<Self, String> {
+        if config.model_timeout.is_zero()
+            || config.guard_limits.0 == 0
+            || config.guard_limits.1 == 0
+        {
+            return Err("model timeout and guard limits must be positive".into());
+        }
         if config.max_output_tokens == 0 {
             return Err("MAI_RUST_MAX_OUTPUT_TOKENS must be positive".into());
         }
-        let logins: HashSet<_> = users.iter().map(|u| u.user_id.as_str()).collect();
-        let ids: HashSet<_> = users.iter().map(|u| u.db_id.as_str()).collect();
-        if logins.len() != users.len()
-            || ids.len() != users.len()
-            || users.iter().any(|u| {
-                u.user_id.is_empty()
-                    || u.user_id != u.user_id.trim()
-                    || u.db_id.is_empty()
-                    || u.db_id != u.db_id.trim()
-                    || u.user_pw.is_empty()
-                    || (u.db_id != u.user_id && logins.contains(u.db_id.as_str()))
-            })
-        {
-            return Err("invalid or colliding OWNER_USERS user_id/db_id".into());
-        }
+        validate_users(&users)?;
         if config.memory_auto_recall && config.memory_db.is_none() {
             return Err("MAI_RUST_MEMORY_DB_PATH required for automatic recall".into());
         }
@@ -231,22 +271,81 @@ impl App {
             }
             (None, false) => None,
         };
-        let workspace = root.as_ref().map(Workspace::new).transpose()?;
+        let workspace = root.as_ref().map(Workspace::owner).transpose()?;
         let mut policy = Policy::new(config.llama_url.clone());
         policy.mode = config.llama_mode;
+        policy.min_ram_mib = config.resource_minimums.0;
+        policy.min_vram_mib = config.resource_minimums.1;
         let supervisor = Arc::new(ModelSupervisor::new(policy, Arc::new(PhysicalRam))?);
+        let store = config
+            .chat_db
+            .as_ref()
+            .map(store::Store::open)
+            .transpose()?
+            .map(Arc::new);
+        let mut recovered = HashMap::new();
+        let selected = if let Some(store) = &store {
+            for user in &users {
+                store.migrate_identity(&user.user_id, &user.db_id)?;
+            }
+            for (id, owner, session, v) in store.recover_jobs()? {
+                if let Some(user) = users.iter().find(|u| u.db_id == owner) {
+                    recovered.insert(
+                        id,
+                        Job {
+                            owner: user.user_id.clone(),
+                            session,
+                            status: v["status"]
+                                .as_str()
+                                .ok_or("corrupt persisted job status")?
+                                .into(),
+                            created: v["created_at"].as_f64().unwrap_or(0.0),
+                            updated: v["updated_at"].as_f64().unwrap_or(0.0),
+                            response: (!v["response"].is_null()).then(|| v["response"].clone()),
+                            error: v["error"].as_str().map(str::to_owned),
+                            tools: v["tools"].as_array().cloned().unwrap_or_default(),
+                            round: v["model_round"].as_u64().map(|n| n as usize),
+                            thinking: v["thinking"].as_str().map(str::to_owned),
+                            stream_progress: None,
+                            memory_update: (!v["memory_update"].is_null())
+                                .then(|| v["memory_update"].clone()),
+                            cancel: CancellationToken::new(),
+                        },
+                    );
+                }
+            }
+            store
+                .preference("selected_model")?
+                .unwrap_or_else(|| config.model.clone())
+        } else {
+            config.model.clone()
+        };
+        let login_limiter = config
+            .login_db
+            .as_ref()
+            .map(store::LoginLimiter::open)
+            .transpose()?
+            .map(Arc::new);
+        let assets = Arc::new(assets::Assets::new(
+            config.upload_root.clone(),
+            config.voice.clone(),
+        )?);
         Ok(Self {
+            store,
+            login_limiter,
+            assets,
             supervisor,
             remote: RemoteHub::new(),
             workspace,
-            selected_model: Arc::new(Mutex::new(config.model.clone())),
+            selected_model: Arc::new(Mutex::new(selected)),
             memory_gates,
             config: Arc::new(config),
             users: Arc::new(users),
             data: Arc::new(Mutex::new(Data {
                 preauth: HashMap::new(),
                 sessions: HashMap::new(),
-                jobs: HashMap::new(),
+                session_seen: HashMap::new(),
+                jobs: recovered,
                 history: HashMap::new(),
             })),
         })
@@ -258,6 +357,27 @@ impl App {
             .map(|u| u.db_id.clone())
             .ok_or_else(|| "unknown authenticated memory owner".into())
     }
+    fn is_owner(&self, login: &str) -> bool {
+        self.users.iter().any(|u| u.user_id == login && !u.trial)
+    }
+    fn persist_job(&self, id: &str, job: &Job) -> Result<(), String> {
+        if let Some(store) = &self.store {
+            store.save_job(
+                &self.memory_user(&job.owner)?,
+                &job.session,
+                id,
+                &job.snapshot(id),
+            )?;
+        }
+        Ok(())
+    }
+    async fn owner_auth(&self, headers: &HeaderMap) -> Result<String, Reply> {
+        let user = self.auth(headers).await?;
+        if !self.is_owner(&user) {
+            return Err(failure(StatusCode::FORBIDDEN, "owner access required"));
+        }
+        Ok(user)
+    }
     async fn auth(&self, headers: &HeaderMap) -> Result<String, Reply> {
         let header = headers
             .get("authorization")
@@ -267,11 +387,26 @@ impl App {
             .strip_prefix("Bearer ")
             .filter(|token| !token.is_empty())
             .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "authentication required"))?;
-        let data = self.data.lock().await;
-        data.sessions
+        let mut data = self.data.lock().await;
+        let user = data
+            .sessions
             .get(token)
             .cloned()
-            .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "invalid authorization token"))
+            .ok_or_else(|| failure(StatusCode::UNAUTHORIZED, "invalid authorization token"))?;
+        if data
+            .session_seen
+            .get(token)
+            .is_some_and(|seen| seen.elapsed() > Duration::from_secs(10 * 3600))
+        {
+            data.sessions.remove(token);
+            data.session_seen.remove(token);
+            return Err(failure(
+                StatusCode::UNAUTHORIZED,
+                "authorization session expired",
+            ));
+        }
+        data.session_seen.insert(token.to_string(), Instant::now());
+        Ok(user)
     }
 }
 #[derive(Deserialize)]
@@ -334,7 +469,7 @@ async fn home(State(app): State<App>) -> impl IntoResponse {
     Html(html).into_response()
 }
 async fn health() -> Reply {
-    success(json!({"status":"ok","mode":"rust-preview"}))
+    success(json!({"status":"ok","mode":"rust"}))
 }
 async fn login_session(State(app): State<App>) -> Reply {
     let token = new_token();
@@ -351,44 +486,100 @@ async fn login(
     State(app): State<App>,
     headers: HeaderMap,
     Json(input): Json<Credentials>,
+) -> axum::response::Response {
+    let (status, body) = login_inner(State(app), headers, Json(input)).await;
+    let retry = body.0["retry_after_seconds"].as_u64();
+    let mut response = (status, body).into_response();
+    if let Some(seconds) = retry {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            seconds.to_string().parse().expect("integer header"),
+        );
+    }
+    response
+}
+fn locked(seconds: u64) -> Reply {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(
+            json!({"detail":"Too many failed login attempts in this browser session","retry_after_seconds":seconds}),
+        ),
+    )
+}
+async fn login_inner(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<Credentials>,
 ) -> Reply {
-    let preauth = headers
+    let nonce = headers
         .get("x-mai-preauth-session")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let mut data = app.data.lock().await;
-    let Some(pre) = data.preauth.get_mut(preauth) else {
+    if nonce.len() < 32 || nonce.len() > 256 || !nonce.is_ascii() {
         return failure(
             StatusCode::BAD_REQUEST,
             "pre-login browser session required",
         );
-    };
-    if Instant::now() >= pre.until {
-        data.preauth.remove(preauth);
-        return failure(StatusCode::BAD_REQUEST, "pre-login browser session expired");
     }
-    if pre.failures >= 5 {
-        return failure(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed login attempts",
-        );
+    if let Some(limiter) = &app.login_limiter {
+        match limiter.remaining(nonce, now()) {
+            Ok(seconds) if seconds > 0 => return locked(seconds),
+            Err(e) => return failure(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            _ => {}
+        }
+    } else {
+        let mut data = app.data.lock().await;
+        let pre = data.preauth.entry(nonce.to_string()).or_insert(PreAuth {
+            until: Instant::now(),
+            failures: 0,
+        });
+        if pre.failures >= 10 {
+            if pre.until > Instant::now() {
+                return locked(pre.until.duration_since(Instant::now()).as_secs() + 1);
+            }
+            pre.failures = 0;
+        }
     }
-    let principal = app
-        .users
-        .iter()
-        .find(|u| u.user_id == input.user_id && u.user_pw == input.user_pw);
+    let principal = app.users.iter().find(|u| {
+        u.user_id == input.user_id.trim() && {
+            use subtle::ConstantTimeEq;
+            bool::from(u.user_pw.as_bytes().ct_eq(input.user_pw.as_bytes()))
+        }
+    });
     let Some(principal) = principal else {
-        pre.failures += 1;
+        if let Some(limiter) = &app.login_limiter {
+            match limiter.failed(nonce, now()) {
+                Ok(seconds) if seconds > 0 => return locked(seconds),
+                Err(e) => return failure(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                _ => {}
+            }
+        } else {
+            let mut data = app.data.lock().await;
+            let pre = data
+                .preauth
+                .get_mut(nonce)
+                .expect("validated browser nonce");
+            pre.failures += 1;
+            if pre.failures >= 10 {
+                pre.until = Instant::now() + Duration::from_secs(3600);
+                return locked(3600);
+            }
+        }
         return failure(StatusCode::FORBIDDEN, "invalid credentials");
     };
-    // Single current login per user, matching legacy re-login behavior.
-    data.preauth.remove(preauth);
+    if let Some(limiter) = &app.login_limiter {
+        if let Err(e) = limiter.succeeded(nonce) {
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
+    let mut data = app.data.lock().await;
+    data.preauth.remove(nonce);
     data.sessions.retain(|_, id| id != &principal.user_id);
     let token = new_token();
     data.sessions
         .insert(token.clone(), principal.user_id.clone());
     success(
-        json!({"token":token,"user_id":principal.user_id,"db_id":principal.db_id,"role":"owner"}),
+        json!({"token":token,"user_id":principal.user_id,"db_id":principal.db_id,"role":if principal.trial{"trial"}else{"owner"}}),
     )
 }
 async fn me(State(app): State<App>, headers: HeaderMap) -> Reply {
@@ -399,7 +590,7 @@ async fn me(State(app): State<App>, headers: HeaderMap) -> Reply {
     let Some(p) = app.users.iter().find(|p| p.user_id == user) else {
         return failure(StatusCode::UNAUTHORIZED, "unknown user");
     };
-    success(json!({"user_id":p.user_id,"db_id":p.db_id,"role":"owner"}))
+    success(json!({"user_id":p.user_id,"db_id":p.db_id,"role":if p.trial {"trial"}else{"owner"}}))
 }
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Reply {
     let token = headers
@@ -421,7 +612,7 @@ fn worker_secret(headers: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 async fn create_remote_session(State(app): State<App>, headers: HeaderMap) -> Reply {
-    let owner = match app.auth(&headers).await {
+    let owner = match app.owner_auth(&headers).await {
         Ok(o) => o,
         Err(e) => return e,
     };
@@ -435,7 +626,7 @@ async fn revoke_owner_remote(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Reply {
-    let owner = match app.auth(&headers).await {
+    let owner = match app.owner_auth(&headers).await {
         Ok(o) => o,
         Err(e) => return e,
     };
@@ -477,9 +668,10 @@ async fn remote_disconnect(
 }
 
 async fn models(State(app): State<App>, headers: HeaderMap) -> Reply {
-    if let Err(e) = app.auth(&headers).await {
-        return e;
-    }
+    let user = match app.auth(&headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
     let entries = match app.supervisor.catalog().await {
         Ok(entries) => entries,
         Err(_) => {
@@ -489,13 +681,20 @@ async fn models(State(app): State<App>, headers: HeaderMap) -> Reply {
             )
         }
     };
-    let current = app.selected_model.lock().await.clone();
+    let current = if app.is_owner(&user) {
+        app.selected_model.lock().await.clone()
+    } else {
+        app.config.model.clone()
+    };
     let mut labels = serde_json::Map::new();
     let mut models = Vec::new();
     for entry in entries {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
+        if !app.is_owner(&user) && id != app.config.model {
+            continue;
+        }
         models.push(id.to_owned());
         let label = entry
             .get("name")
@@ -505,7 +704,7 @@ async fn models(State(app): State<App>, headers: HeaderMap) -> Reply {
         labels.insert(id.to_owned(), json!(label));
     }
     success(json!({
-        "models":models,"current":current,"locked":false,
+        "models":models,"current":current,"locked":!app.is_owner(&user),
         "labels":labels,"backend":"llamacpp"
     }))
 }
@@ -514,7 +713,7 @@ async fn model_select(
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> Reply {
-    if let Err(e) = app.auth(&headers).await {
+    if let Err(e) = app.owner_auth(&headers).await {
         return e;
     }
     let Some(model) = input
@@ -530,6 +729,11 @@ async fn model_select(
         Ok(guard) => guard,
         Err(err) => return failure(StatusCode::SERVICE_UNAVAILABLE, &err),
     };
+    if let Some(store) = &app.store {
+        if let Err(e) = store.set_preference("selected_model", model) {
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
     *app.selected_model.lock().await = model.to_string();
     success(json!({"model":model,"status":"loaded"}))
 }
@@ -546,18 +750,31 @@ async fn submit_job(
     if input.message.trim().is_empty() || input.session_id.trim().is_empty() {
         return failure(StatusCode::UNPROCESSABLE_ENTITY, "empty prompt/session");
     }
-    let selected = app.selected_model.lock().await.clone();
+    let selected = if app.is_owner(&user) {
+        app.selected_model.lock().await.clone()
+    } else {
+        app.config.model.clone()
+    };
     if input.model.as_ref().is_some_and(|m| m != &selected) {
         return failure(
             StatusCode::CONFLICT,
             "requested model differs from selected model",
         );
     }
-    if !input.attachments.is_empty() {
-        return failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "attachments are not migrated yet",
-        );
+    let images = match app
+        .assets
+        .images(
+            &app.memory_user(&user).unwrap(),
+            app.is_owner(&user),
+            &input.attachments,
+        )
+        .await
+    {
+        Ok(images) => images,
+        Err(e) => return e,
+    };
+    if !app.is_owner(&user) && input.remote_session_id.is_some() {
+        return failure(StatusCode::FORBIDDEN, "remote management is owner only");
     }
     if let Some(id) = input.remote_session_id.as_deref() {
         if !app.remote.belongs_to(&user, id).await {
@@ -569,8 +786,51 @@ async fn submit_job(
     }
     let job_id = new_token();
     let cancel = CancellationToken::new();
+    let persisted_history = if let Some(store) = &app.store {
+        let owner = app.memory_user(&user).unwrap();
+        let history = match store.messages(
+            &owner,
+            &input.session_id,
+            Some(app.config.history_limit),
+            true,
+        ) {
+            Ok(v) => v,
+            Err(e) => return failure(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+        let metadata = json!({"attachments":input.attachments});
+        if let Err(e) = store.append(
+            &owner,
+            &input.session_id,
+            "user",
+            &input.message,
+            Some(&metadata),
+            now(),
+        ) {
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        Some(history)
+    } else {
+        None
+    };
     let previous = {
         let mut data = app.data.lock().await;
+        let mut finished: Vec<_> = data
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                !matches!(j.status.as_str(), "pending" | "running")
+                    && !j
+                        .memory_update
+                        .as_ref()
+                        .is_some_and(|v| v["status"] == "pending")
+            })
+            .map(|(id, j)| (id.clone(), j.created))
+            .collect();
+        finished.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let remove = finished.len().saturating_sub(64);
+        for (id, _) in finished.into_iter().take(remove) {
+            data.jobs.remove(&id);
+        }
         for job in data
             .jobs
             .values_mut()
@@ -578,11 +838,12 @@ async fn submit_job(
         {
             job.cancel.cancel();
         }
-        let previous = data
-            .history
-            .get(&(user.clone(), input.session_id.clone()))
+        let cached = data.history.get(&(user.clone(), input.session_id.clone()));
+        let previous = persisted_history
+            .as_ref()
+            .or(cached)
             .map(|stored| {
-                stored[stored.len().saturating_sub(16)..]
+                stored[stored.len().saturating_sub(app.config.history_limit)..]
                     .iter()
                     .filter_map(|item| {
                         let role = match item.get("role").and_then(Value::as_str) {
@@ -598,14 +859,17 @@ async fn submit_job(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        data.history
-            .entry((user.clone(), input.session_id.clone()))
-            .or_default()
-            .push(json!({"role":"user","content":input.message,"created_at":now()}));
+        if app.store.is_none() {
+            data.history
+                .entry((user.clone(), input.session_id.clone()))
+                .or_default()
+                .push(json!({"role":"user","content":input.message,"created_at":now()}));
+        }
         data.jobs.insert(
             job_id.clone(),
             Job {
                 owner: user.clone(),
+                session: input.session_id.clone(),
                 status: "pending".into(),
                 created: now(),
                 updated: now(),
@@ -619,6 +883,12 @@ async fn submit_job(
                 cancel: cancel.clone(),
             },
         );
+        if let Some(job) = data.jobs.get(&job_id) {
+            if let Err(e) = app.persist_job(&job_id, job) {
+                data.jobs.remove(&job_id);
+                return failure(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
+        }
         previous
     };
     tokio::spawn(run_job(RunJob {
@@ -629,6 +899,7 @@ async fn submit_job(
         message: input.message,
         selected,
         previous,
+        images,
         remote_session_id: input.remote_session_id,
         cancel,
     }));
@@ -645,6 +916,7 @@ struct RunJob {
     message: String,
     selected: String,
     previous: Vec<Message>,
+    images: Vec<Value>,
     remote_session_id: Option<String>,
     cancel: CancellationToken,
 }
@@ -657,6 +929,7 @@ async fn run_job(request: RunJob) {
         message,
         selected,
         previous,
+        images,
         remote_session_id,
         cancel,
     } = request;
@@ -666,6 +939,7 @@ async fn run_job(request: RunJob) {
             if let Some(job) = app.data.lock().await.jobs.get_mut(&id) {
                 job.status = "failed".into();
                 job.error = Some(error);
+                let _ = app.persist_job(&id, job);
             }
             return;
         }
@@ -681,7 +955,7 @@ async fn run_job(request: RunJob) {
         Some(tokio::select! {
             biased;
             _=cancel.cancelled()=>{
-                if let Some(job)=app.data.lock().await.jobs.get_mut(&id) { job.status="cancelled".into();job.updated=now(); }
+                if let Some(job)=app.data.lock().await.jobs.get_mut(&id) { job.status="cancelled".into();job.updated=now();let _=app.persist_job(&id,job); }
                 return;
             }
             guard=gate.lock_owned()=>guard,
@@ -696,8 +970,26 @@ async fn run_job(request: RunJob) {
             job.updated = now();
         }
     }
-    let run_files = match app
-        .workspace
+    let workspace = if app.is_owner(&user) {
+        Ok(app.workspace.clone())
+    } else {
+        app.assets
+            .directory(&memory_user, false)
+            .and_then(Workspace::new)
+            .map(Some)
+    };
+    let workspace = match workspace {
+        Ok(v) => v,
+        Err(error) => {
+            if let Some(job) = app.data.lock().await.jobs.get_mut(&id) {
+                job.status = "failed".into();
+                job.error = Some(error);
+                let _ = app.persist_job(&id, job);
+            }
+            return;
+        }
+    };
+    let run_files = match workspace
         .as_ref()
         .map(|workspace| RunFiles::new(workspace.clone()).map(Arc::new))
         .transpose()
@@ -709,6 +1001,7 @@ async fn run_job(request: RunJob) {
                 job.status = "failed".into();
                 job.updated = now();
                 job.error = Some(format!("workspace scratch initialization: {err}"));
+                let _ = app.persist_job(&id, job);
             }
             return;
         }
@@ -723,8 +1016,8 @@ async fn run_job(request: RunJob) {
         .expect("nonempty authenticated run identifiers"),
     );
     let tools_scope = run_files.clone();
-    let terminal_sessions = if app.config.enable_terminal {
-        match (&run_files, &app.workspace) {
+    let terminal_sessions = if app.config.enable_terminal && app.is_owner(&user) {
+        match (&run_files, &workspace) {
             (Some(scope), Some(workspace)) => Some(Arc::new(TerminalSessions::new(
                 scope.clone(),
                 workspace.root().to_path_buf(),
@@ -752,11 +1045,18 @@ async fn run_job(request: RunJob) {
     let outcome = {
         let task = async {
             let _model_guard = app.supervisor.acquire(&selected, &cancel).await?;
-            let mut model = LlamaCpp::new(config)?.with_streaming(progress_tx)?;
+            let mut model = LlamaCpp::new(config)?
+                .with_streaming(progress_tx)?
+                .with_images(images)?
+                .with_system_prompt(mai_runtime::prompts::agent(app.is_owner(&user)))?;
             let mut tools = Registry::new();
             register_basics(&mut tools)?;
-            if let Some(browser) = &aside_browser {
-                register_aside_browser(&mut tools, browser.clone(), cancel.clone())?;
+            mai_runtime::web::register_web(&mut tools)?;
+            mai_runtime::market::register_market(&mut tools)?;
+            if app.is_owner(&user) {
+                if let Some(browser) = &aside_browser {
+                    register_aside_browser(&mut tools, browser.clone(), cancel.clone())?;
+                }
             }
             // The stable Python db_id is the memory owner, not the login name.
             // Search always opens a read-only connection, even when postprocessing
@@ -777,35 +1077,51 @@ async fn run_job(request: RunJob) {
                 register_memory_session(&mut tools, memory.clone())?;
                 model = model.with_memory(memory)?;
             }
-            if let (Some(workspace), Some(scope)) = (&app.workspace, &tools_scope) {
+            let mut pc = Registry::new();
+            if let (Some(workspace), Some(scope)) = (&workspace, &tools_scope) {
                 let limited = workspace.scoped_to_run(&scope.scratch_path()?)?;
-                register_workspace_reads(&mut tools, &limited)?;
-            }
-            if let Some(scope) = &tools_scope {
-                register_run_file_tools(&mut tools, scope)?;
+                register_workspace_reads(&mut pc, &limited)?;
+                register_run_file_tools(&mut pc, scope)?;
                 if let Some(manager) = &active_sessions {
-                    register_terminal_sessions(&mut tools, manager.clone(), cancel.clone())?;
+                    register_terminal_sessions(&mut pc, manager.clone(), cancel.clone())?;
                 }
             }
-            register_switch(&mut tools, route.clone())?;
             for name in [
                 "file_list",
                 "file_search",
-                "document_read",
-                "code_read",
-                "code_search",
-                "code_edit",
-                "file_write",
                 "file_delete",
                 "file_move",
                 "file_copy",
-                "terminal_run",
+                "code_read",
+                "code_search",
+                "calculator",
+                "current_time",
+                "csv_aggregate",
             ] {
-                if let Some(tool) = tools.take(name) {
+                pc.take(name);
+                tools.take(name);
+            }
+            for name in pc.names() {
+                let tool = pc.take(&name).expect("registered PC tool");
+                if app.is_owner(&user) {
                     tools.register(route_tool(tool, route.clone()))?;
+                } else if matches!(
+                    name.as_str(),
+                    "document_read" | "code_symbols" | "file_write"
+                ) {
+                    tools.register(tool)?;
                 }
             }
-            let mut engine = Engine::new(model, tools, Duration::from_secs(500))
+            if app.is_owner(&user) {
+                assets::register_download(&mut tools, app.assets.clone())?;
+                register_switch(&mut tools, route.clone())?;
+            }
+            let mut engine = Engine::new(model, tools, app.config.model_timeout)
+                .and_then(|engine| {
+                    engine
+                        .with_guards(app.config.guard_limits.0, app.config.guard_limits.1)
+                        .and_then(|e| e.with_tool_result_limit(app.config.inline_tool_chars))
+                })
                 .map_err(|err| err.to_string())?;
             engine
                 .run_with_history(&message, &previous, &cancel, &tx)
@@ -916,15 +1232,33 @@ async fn run_job(request: RunJob) {
                 Err(error) => job.memory_update = Some(json!({"status":"failed","error":error})),
             }
         }
+        if let Some(store) = &app.store {
+            let metadata = json!({"model":selected,"model_rounds":result.rounds,"tools":job.tools});
+            if let Err(e) = store.append(
+                &memory_user,
+                &session,
+                "assistant",
+                &result.answer,
+                Some(&metadata),
+                now(),
+            ) {
+                job.status = "failed".into();
+                job.error = Some(format!("chat persistence: {e}"));
+                let _ = app.persist_job(&id, job);
+                return;
+            }
+        }
         job.status = "completed".into();
         job.response = Some(json!({
             "answer":result.answer,"model":selected,"model_rounds":result.rounds,
             "tools":job.tools,"verification_rejections":[]
         }));
-        data.history
-            .entry((user, session))
-            .or_default()
-            .push(json!({"role":"assistant","content":result.answer,"created_at":now()}));
+        if app.store.is_none() {
+            data.history
+                .entry((user, session))
+                .or_default()
+                .push(json!({"role":"assistant","content":result.answer,"created_at":now()}));
+        }
     } else {
         job.status = "failed".into();
         job.error = Some(
@@ -932,6 +1266,13 @@ async fn run_job(request: RunJob) {
                 .err()
                 .unwrap_or_else(|| "runtime finished without result".into()),
         );
+    }
+    if let Some(job) = data.jobs.get_mut(&id) {
+        if let Err(e) = app.persist_job(&id, job) {
+            job.status = "failed".into();
+            job.response = None;
+            job.error = Some(format!("job persistence: {e}"));
+        }
     }
     drop(data);
     if let Some(turn) = pending_memory {
@@ -942,6 +1283,10 @@ async fn run_job(request: RunJob) {
                 Err(error) => json!({"status":"failed","error":error}),
             });
             job.updated = now();
+            if let Err(e) = app.persist_job(&id, job) {
+                job.memory_update =
+                    Some(json!({"status":"failed","error":format!("job persistence: {e}")}));
+            }
         }
     }
 }
@@ -1010,10 +1355,18 @@ async fn get_job(State(app): State<App>, Path(id): Path<String>, headers: Header
         Err(e) => return e,
     };
     let data = app.data.lock().await;
-    match data.jobs.get(&id).filter(|j| j.owner == user) {
-        Some(job) => success(job.snapshot(&id)),
-        None => failure(StatusCode::NOT_FOUND, "chat job not found"),
+    if let Some(job) = data.jobs.get(&id).filter(|j| j.owner == user) {
+        return success(job.snapshot(&id));
     }
+    drop(data);
+    if let Some(store) = &app.store {
+        return match store.job(&app.memory_user(&user).unwrap(), &id) {
+            Ok(Some(v)) => success(v),
+            Ok(None) => failure(StatusCode::NOT_FOUND, "chat job not found"),
+            Err(e) => failure(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+    }
+    failure(StatusCode::NOT_FOUND, "chat job not found")
 }
 async fn cancel_job(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap) -> Reply {
     let user = match app.auth(&headers).await {
@@ -1041,6 +1394,12 @@ async fn session_history(
         Ok(x) => x,
         Err(e) => return e,
     };
+    if let Some(store) = &app.store {
+        return match store.messages(&app.memory_user(&user).unwrap(), &id, None, false) {
+            Ok(messages) => success(json!({"session_id":id,"messages":messages})),
+            Err(e) => failure(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+    }
     let data = app.data.lock().await;
     success(
         json!({"session_id":id,"messages":data.history.get(&(user,id.clone())).cloned().unwrap_or_default()}),
@@ -1056,6 +1415,18 @@ async fn clear_session(
         Err(e) => return e,
     };
     let mut data = app.data.lock().await;
+    for job in data
+        .jobs
+        .values_mut()
+        .filter(|j| j.owner == user && j.session == id)
+    {
+        job.cancel.cancel();
+    }
+    if let Some(store) = &app.store {
+        if let Err(e) = store.clear(&app.memory_user(&user).unwrap(), &id) {
+            return failure(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
     data.history.remove(&(user, id.clone()));
     success(json!({"session_id":id,"cleared":true}))
 }
@@ -1085,61 +1456,71 @@ fn router(app: App) -> Router {
         .route("/chat/jobs/active", get(active_jobs))
         .route("/chat/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/session/{id}", get(session_history).delete(clear_session))
+        .merge(assets::routes())
+        .merge(remote_ui::routes())
         .nest_service("/static", ServeDir::new(app.config.ui_dir.clone()))
         .with_state(app)
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Explicitly limited to loopback while auth/persistence/worker parity remains incomplete.
-    let users: Vec<User> = serde_json::from_str(
-        &env::var("OWNER_USERS").map_err(|_| "OWNER_USERS environment variable required")?,
-    )?;
-    if users.is_empty()
-        || users
-            .iter()
-            .any(|u| u.user_id.is_empty() || u.user_pw.is_empty() || u.db_id.is_empty())
-    {
-        return Err("OWNER_USERS must contain valid nonempty user records".into());
+    let root = settings::project_root()?;
+    let mut loaded = settings::Loaded::load(&root, env::vars())?;
+    if env::args().any(|a| a == "--init-memory") {
+        settings::initialize_memory(&loaded)?;
+        println!("기억 DB 준비 완료. 기존 데이터는 초기화하지 않았습니다.");
+        return Ok(());
     }
-    let model = env::var("MAI_RUST_MODEL").map_err(|_| "MAI_RUST_MODEL required")?;
-    let port: u16 = env::var("MAI_RUST_PORT")
-        .unwrap_or_else(|_| "8100".into())
-        .parse()?;
-    let ui = env::var("MAI_RUST_UI_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../python/mai/app/static")
-        });
-    let config = Config {
-        model,
-        llama_url: env::var("LLAMACPP_HOST").unwrap_or_else(|_| "http://127.0.0.1:8080".into()),
-        llama_mode: BackendMode::from_setting(env::var("MAI_RUST_LLAMA_MODE").ok().as_deref())?,
-        max_output_tokens: env::var("MAI_RUST_MAX_OUTPUT_TOKENS")
-            .unwrap_or_else(|_| "32768".into())
-            .parse()?,
-        ui_dir: ui,
-        workspace_root: env::var_os("MAI_RUST_WORKSPACE_ROOT").map(PathBuf::from),
-        memory_db: env::var_os("MAI_RUST_MEMORY_DB_PATH").map(PathBuf::from),
-        segment_db: env::var_os("MAI_RUST_SEGMENT_DB_PATH").map(PathBuf::from),
-        memory_write: memory_write_enabled(env::var("MAI_RUST_MEMORY_WRITE").ok().as_deref())?,
-        memory_auto_recall: memory_auto_recall_enabled(
-            env::var("MAI_RUST_MEMORY_AUTO_RECALL").ok().as_deref(),
-        )?,
-        aside: AsideConfig::from_settings(
-            env::var("MAI_RUST_ENABLE_ASIDE").ok().as_deref(),
-            env::var_os("MAI_RUST_ASIDE_COMMAND").map(PathBuf::from),
-        )?,
-        // All accounts accepted by this preview are OWNER_USERS owners.
-        // Default on; 0/false/off explicitly disables terminal execution.
-        enable_terminal: owner_terminal_enabled(
-            env::var("MAI_RUST_ENABLE_TERMINAL").ok().as_deref(),
-        ),
-    };
-    let state = App::new(config, users).map_err(std::io::Error::other)?;
+    std::env::set_current_dir(&loaded.base)?;
+    let port = loaded.port;
+    if env::args().any(|a| a == "--check") {
+        if !loaded.config.ui_dir.join("index.html").is_file() {
+            return Err("Web UI files are missing".into());
+        }
+        println!(
+            "설정 읽기 완료: {} (계정 {}개, 로컬 포트 {}). 모델 추론·GPU·마이크 검증은 별도입니다.",
+            loaded.root.display(),
+            loaded.users.len(),
+            port
+        );
+        return Ok(());
+    }
+    // Bind first so a second server cannot load an additional model.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("MAI Rust preview listening only on http://127.0.0.1:{port} (not production-ready)");
-    axum::serve(listener, router(state)).await?;
+    if env::args().any(|a| a == "--manage-llama")
+        && (loaded.config.memory_write || !loaded.values.contains_key("MAI_RUST_MEMORY_WRITE"))
+    {
+        let (memory, segments) = settings::initialize_memory(&loaded)?;
+        loaded.config.memory_db = Some(memory);
+        loaded.config.segment_db = Some(segments);
+        loaded.config.memory_write = true;
+    }
+    let mut managed = if env::args().any(|a| a == "--manage-llama") {
+        Some(settings::start_llama(&loaded).await?)
+    } else {
+        None
+    };
+    let state = App::new(loaded.config, loaded.users).map_err(std::io::Error::other)?;
+    let mut hosting = hosting::start(&loaded.values, port).await?;
+    eprintln!("{}", hosting.description);
+    let shutdown_state = state.clone();
+    eprintln!("MAI Rust listening on http://127.0.0.1:{port}");
+    axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        let _=tokio::signal::ctrl_c().await;
+        let data=shutdown_state.data.lock().await;
+        for job in data.jobs.values(){job.cancel.cancel();}
+        drop(data);
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
+        loop {
+            if !shutdown_state.data.lock().await.jobs.values().any(|j|matches!(j.status.as_str(),"pending"|"running")||j.memory_update.as_ref().is_some_and(|v|v["status"]=="pending")){break;}
+            if tokio::time::Instant::now()>=deadline{eprintln!("shutdown cleanup deadline exceeded; interrupted jobs will be recovered on restart");break;}
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await?;
+    hosting.close().await?;
+    if let Some(managed) = &mut managed {
+        managed.close().await;
+    }
     Ok(())
 }
 
@@ -1168,11 +1549,22 @@ mod tests {
                     memory_write: false,
                     memory_auto_recall: false,
                     aside: None,
+                    chat_db: None,
+                    login_db: None,
+                    upload_root: None,
+                    voice: assets::VoiceConfig::default(),
+                    remote_binaries: HashMap::new(),
+                    history_limit: 16,
+                    model_timeout: Duration::from_secs(500),
+                    inline_tool_chars: 8000,
+                    guard_limits: (5, 5),
+                    resource_minimums: (6144, 1024),
                 },
                 vec![User {
                     user_id: "owner".into(),
                     user_pw: "secret".into(),
                     db_id: "unit".into(),
+                    trial: false,
                 }],
             )
             .expect("valid test supervisor"),
@@ -1201,6 +1593,16 @@ mod tests {
             memory_write: false,
             memory_auto_recall: false,
             aside: None,
+            chat_db: None,
+            login_db: None,
+            upload_root: None,
+            voice: assets::VoiceConfig::default(),
+            remote_binaries: HashMap::new(),
+            history_limit: 16,
+            model_timeout: Duration::from_secs(500),
+            inline_tool_chars: 8000,
+            guard_limits: (5, 5),
+            resource_minimums: (6144, 1024),
         };
         let app = App::new(config, vec![]).expect("owner workspace fallback");
         assert!(app.workspace.is_some());
@@ -1283,7 +1685,7 @@ mod tests {
         assert_eq!(history.status(), StatusCode::OK);
     }
     #[tokio::test]
-    async fn health_is_loopback_preview() {
+    async fn health_reports_native_server_liveness() {
         let response = test_app()
             .oneshot(
                 Request::builder()

@@ -1,7 +1,6 @@
 //! Workspace-scoped native file and code tools. Each definition is registered
-//! once; future Host/Client dispatch may reuse these schemas unchanged.
-//! Unlike legacy owner tools, preview access is restricted to a canonical root.
-//! No symlinks are followed for directory traversal, and no path escapes root.
+//! once and reused by Host/Client routing. Owner paths follow OS permissions;
+//! confined trial workspaces reject escapes. Run scratch remains isolated.
 use crate::{Registry, Tool, ToolSchema};
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +15,7 @@ use walkdir::WalkDir;
 pub struct Workspace {
     root: Arc<PathBuf>,
     allowed_scratch: Option<Arc<PathBuf>>,
+    unrestricted: bool,
 }
 impl Workspace {
     pub fn root(&self) -> &Path {
@@ -29,7 +29,13 @@ impl Workspace {
         Ok(Self {
             root: Arc::new(root),
             allowed_scratch: None,
+            unrestricted: false,
         })
+    }
+    pub fn owner(root: impl AsRef<Path>) -> Result<Self, String> {
+        let mut workspace = Self::new(root)?;
+        workspace.unrestricted = true;
+        Ok(workspace)
     }
     /// Protect other jobs' scratch paths from read/search/list tools.
     pub fn scoped_to_run(&self, scratch: &Path) -> Result<Self, String> {
@@ -45,6 +51,7 @@ impl Workspace {
         Ok(Self {
             root: self.root.clone(),
             allowed_scratch: Some(Arc::new(allowed)),
+            unrestricted: self.unrestricted,
         })
     }
     fn visible(&self, path: &Path) -> bool {
@@ -74,7 +81,7 @@ impl Workspace {
             ancestor = ancestor.parent().ok_or("invalid filesystem path")?;
         }
         let canonical = fs::canonicalize(ancestor).map_err(|e| e.to_string())?;
-        if !canonical.starts_with(self.root.as_path()) {
+        if !self.unrestricted && !canonical.starts_with(self.root.as_path()) {
             return Err("path outside allowed workspace".into());
         }
         // Verify relative lexical path does not contain .. escapes even when
@@ -89,7 +96,7 @@ impl Workspace {
                 _ => return Err("unsafe path component".into()),
             }
         }
-        if !resolved.starts_with(self.root.as_path()) {
+        if !self.unrestricted && !resolved.starts_with(self.root.as_path()) {
             return Err("path outside allowed workspace".into());
         }
         if let Some(own) = &self.allowed_scratch {
@@ -187,23 +194,8 @@ fn list(ws: &Workspace, arg: &Value) -> Result<Value, String> {
         "collection":result_window(items.len(),truncated)}),
     )
 }
-fn read(ws: &Workspace, arg: &Value) -> Result<Value, String> {
-    let path = ws.path(str_arg(arg, "path")?)?;
-    let encoding = arg
-        .get("encoding")
-        .and_then(Value::as_str)
-        .unwrap_or("utf-8");
-    if encoding != "utf-8" && encoding != "utf-8-sig" {
-        return Err("preview supports UTF-8 only".into());
-    }
-    let max = integer_arg(arg, "max_chars", 50_000, 1, 1_000_000)?;
-    let text = text_from_file(&path, 4_000_000)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let truncated = text.chars().count() > max;
-    let content = text.chars().take(max).collect::<String>();
-    Ok(
-        json!({"path":path.to_string_lossy(),"content":content,"truncated":truncated,"encoding":encoding}),
-    )
+fn read(ws: &Workspace, args: &Value) -> Result<Value, String> {
+    crate::documents::read_file(&ws.path(str_arg(args, "path")?)?, args)
 }
 fn code_read(ws: &Workspace, arg: &Value) -> Result<Value, String> {
     let path = ws.path(str_arg(arg, "path")?)?;
@@ -386,6 +378,7 @@ fn register_workspace_with_mode(
     workspace: &Workspace,
     include_edit: bool,
 ) -> Result<(), String> {
+    add(registry,workspace,"code_symbols","Parse source symbols using an explicit native Tree-sitter parser. Syntax errors fail visibly; positions are 1-based.",json!({"type":"object","properties":{"path":{"type":"string"},"parser":{"type":"string","enum":["python","javascript","typescript","tsx","c","cpp","java","go","rust","ruby"]}},"required":["path","parser"],"additionalProperties":false}),|w,a|crate::symbols::read(&w.path(str_arg(a,"path")?)?,str_arg(a,"parser")?))?;
     add(
         registry,
         workspace,
@@ -411,9 +404,9 @@ fn register_workspace_with_mode(
         registry,
         workspace,
         "document_read",
-        "Read UTF-8 plain text file in workspace",
+        "Read plain text or structured PDF, DOCX, XLSX, PPTX and CSV files. Respect truncation metadata.",
         json!({"type":"object","properties":{"path":{"type":"string"},"encoding":{"type":"string"},
-            "max_chars":{"type":"integer"}},"required":["path"],"additionalProperties":false}),
+            "max_chars":{"type":["integer","null"],"minimum":1}},"required":["path"],"additionalProperties":false}),
         read,
     )?;
     add(

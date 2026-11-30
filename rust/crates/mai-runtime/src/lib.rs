@@ -1,25 +1,31 @@
 //! Native, async, JSON-based MAI agent engine.
 //! This crate has no MCP/verifier dependency and does not modify the legacy UI.
-//! It is an isolated foundation, not a production-ready replacement for MAI.
+//! Supported contracts and remaining transition gates are documented in rust/docs/replacement.md.
 
 pub mod aside_browser;
 pub mod client_scratch;
+pub mod documents;
 pub mod file_mutations;
 pub mod llamacpp;
+pub mod market;
 pub mod memory_postprocess;
 pub mod native_memory;
 pub mod native_memory_write;
 pub mod native_tools;
+pub mod prompts;
 mod sentence_breaker;
 pub mod stream_completion;
 pub mod supervisor;
+pub mod symbols;
 pub mod terminal;
 pub mod terminal_sessions;
+pub mod tool_results;
+pub mod web;
 pub mod working_memory;
 pub mod workspace_route;
 pub mod workspace_tools;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -123,6 +129,7 @@ pub enum Event {
     },
     Tool {
         name: String,
+        arguments: Value,
         ok: bool,
         result: Value,
     },
@@ -141,6 +148,7 @@ pub enum RunError {
     InvalidModelResponse,
     Model(String),
     ModelTimeout,
+    Guard(String),
     Cancelled,
 }
 
@@ -155,6 +163,9 @@ pub struct Engine<M: Model> {
     model: M,
     registry: Registry,
     model_timeout: Duration,
+    failure_limit: usize,
+    progress_limit: usize,
+    inline_tool_chars: usize,
 }
 
 impl<M: Model> Engine<M> {
@@ -166,7 +177,29 @@ impl<M: Model> Engine<M> {
             model,
             registry,
             model_timeout,
+            failure_limit: 5,
+            progress_limit: 5,
+            inline_tool_chars: 8000,
         })
+    }
+
+    pub fn with_guards(
+        mut self,
+        failure_limit: usize,
+        progress_limit: usize,
+    ) -> Result<Self, String> {
+        if failure_limit == 0 || progress_limit == 0 {
+            return Err("guard limits must be positive".into());
+        }
+        self.failure_limit = failure_limit;
+        self.progress_limit = progress_limit;
+        Ok(self)
+    }
+
+    pub fn with_tool_result_limit(mut self, chars: usize) -> Result<Self, String> {
+        tool_results::Results::new(chars)?;
+        self.inline_tool_chars = chars;
+        Ok(self)
     }
 
     pub async fn run(
@@ -195,6 +228,14 @@ impl<M: Model> Engine<M> {
         {
             return self.finish_error(RunError::InvalidInput, events).await;
         }
+        self.registry.take("tool_result_read");
+        let evidence = Arc::new(std::sync::Mutex::new(
+            tool_results::Results::new(self.inline_tool_chars).expect("validated inline limit"),
+        ));
+        if !self.registry.tools.is_empty() {
+            tool_results::register(&mut self.registry, &evidence)
+                .expect("built-in evidence tool schema");
+        }
         let mut messages = prior.to_vec();
         messages.push(Message {
             role: Role::User,
@@ -202,6 +243,10 @@ impl<M: Model> Engine<M> {
         });
         let mut enabled = BTreeSet::new();
         let mut rounds = 0;
+        let mut last_failure: Option<(String, String)> = None;
+        let mut failure_streak = 0usize;
+        let mut last_round = None;
+        let mut identical_rounds = 0usize;
         emit(events, Event::Started).await;
         loop {
             if cancellation.is_cancelled() {
@@ -278,9 +323,20 @@ impl<M: Model> Engine<M> {
                             .finish_error(RunError::InvalidModelResponse, events)
                             .await;
                     }
+                    let mut observations = Vec::new();
                     for call in calls {
                         if cancellation.is_cancelled() {
                             return self.finish_error(RunError::Cancelled, events).await;
+                        }
+                        let arguments = call.arguments.clone();
+                        let fingerprint =
+                            json!({"name":call.name,"arguments":arguments}).to_string();
+                        if last_failure
+                            .as_ref()
+                            .is_some_and(|(call, _)| call == &fingerprint)
+                            && failure_streak >= self.failure_limit
+                        {
+                            return self.finish_error(RunError::Guard("same tool call repeatedly failed; refusing unchanged execution".into()),events).await;
                         }
                         let name = call.name;
                         let result = if name == "tool_manual" {
@@ -312,19 +368,62 @@ impl<M: Model> Engine<M> {
                             Ok(value) => (true, value),
                             Err(reason) => (false, json!({"error":reason})),
                         };
+                        let observation =
+                            json!({"call":fingerprint,"ok":ok,"result":value}).to_string();
+                        observations.push(observation);
+                        if ok {
+                            last_failure = None;
+                            failure_streak = 0;
+                        } else {
+                            let key = (fingerprint, value.to_string());
+                            if last_failure.as_ref() == Some(&key) {
+                                failure_streak += 1;
+                            } else {
+                                failure_streak = 1;
+                                last_failure = Some(key);
+                            }
+                        }
+                        let model_value = if name == "tool_result_read" {
+                            Ok(value.clone())
+                        } else {
+                            evidence.lock().expect("evidence lock").view(&value)
+                        };
+                        let model_value = match model_value {
+                            Ok(v) => v,
+                            Err(reason) => {
+                                return self.finish_error(RunError::Guard(reason), events).await
+                            }
+                        };
                         messages.push(Message {
                             role: Role::Tool,
-                            content: json!({"name":name,"ok":ok,"result":value}).to_string(),
+                            content: json!({"name":name,"ok":ok,"result":model_value}).to_string(),
                         });
                         emit(
                             events,
                             Event::Tool {
                                 name,
+                                arguments,
                                 ok,
                                 result: value,
                             },
                         )
                         .await;
+                    }
+                    if last_round.as_ref() == Some(&observations) {
+                        identical_rounds += 1;
+                    } else {
+                        last_round = Some(observations);
+                        identical_rounds = 1;
+                    }
+                    if identical_rounds > self.progress_limit {
+                        return self
+                            .finish_error(
+                                RunError::Guard(
+                                    "consecutive tool rounds made no structural progress".into(),
+                                ),
+                                events,
+                            )
+                            .await;
                     }
                 }
             }
@@ -398,103 +497,26 @@ fn activate(
     Ok(json!({"activated":true}))
 }
 
-/// Strict object-schema subset: object, properties, required,
-/// additionalProperties=false, enum, array items, and primitive types.
-/// Full JSON Schema support is intentionally *not* claimed here.
+/// Validate the complete JSON Schema contract without network/file ref retrieval.
+fn compiled_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
+    if schema.get("type") != Some(&json!("object"))
+        || !schema.get("properties").is_some_and(Value::is_object)
+    {
+        return Err("tool schema requires an object root and properties".into());
+    }
+    jsonschema::validator_for(schema).map_err(|e| format!("invalid tool schema: {e}"))
+}
 fn validate_schema(schema: &Value) -> Result<(), String> {
-    if schema.get("type") != Some(&json!("object")) {
-        return Err("tool schema root must have type=object".into());
-    }
-    if !schema.get("properties").is_some_and(Value::is_object) {
-        return Err("tool schema properties must be an object".into());
-    }
-    Ok(())
+    compiled_schema(schema).map(|_| ())
 }
-
 pub fn validate_arguments(schema: &Value, args: &Value) -> Result<(), String> {
-    validate_schema(schema)?;
-    let obj = args
-        .as_object()
-        .ok_or("tool arguments must be a JSON object")?;
-    let props = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .ok_or("properties missing")?;
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for field in required {
-            let name = field.as_str().ok_or("invalid required entry")?;
-            if !obj.contains_key(name) {
-                return Err(format!("missing field: {name}"));
-            }
-        }
-    }
-    for (name, value) in obj {
-        let Some(rule) = props.get(name) else {
-            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-                return Err(format!("unknown field: {name}"));
-            }
-            continue;
-        };
-        validate_value(rule, value, name)?;
-    }
-    Ok(())
-}
-
-fn validate_value(rule: &Value, value: &Value, field: &str) -> Result<(), String> {
-    let valid = match rule.get("type").and_then(Value::as_str) {
-        Some("string") => value.is_string(),
-        Some("integer") => value.is_i64() || value.is_u64(),
-        Some("number") => value.is_number(),
-        Some("boolean") => value.is_boolean(),
-        Some("array") => value.is_array(),
-        Some("object") => value.is_object(),
-        Some("null") => value.is_null(),
-        Some(_) => return Err(format!("unsupported schema type for {field}")),
-        None => return Err(format!("missing schema type for {field}")),
-    };
-    if !valid {
-        return Err(format!("invalid type for {field}"));
-    }
-    if let Some(options) = rule.get("enum").and_then(Value::as_array) {
-        if !options.contains(value) {
-            return Err(format!("invalid enum for {field}"));
-        }
-    }
-    if let Some(items) = value.as_array() {
-        if let Some(item_rule) = rule.get("items") {
-            for (index, item) in items.iter().enumerate() {
-                validate_value(item_rule, item, &format!("{field}[{index}]"))?;
-            }
-        }
-    }
-    if let Some(nested) = value.as_object() {
-        if let Some(properties) = rule.get("properties").and_then(Value::as_object) {
-            validate_nested(rule, nested, properties, field)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_nested(
-    rule: &Value,
-    obj: &Map<String, Value>,
-    properties: &Map<String, Value>,
-    path: &str,
-) -> Result<(), String> {
-    if let Some(required) = rule.get("required").and_then(Value::as_array) {
-        for entry in required {
-            let name = entry.as_str().ok_or("invalid nested required entry")?;
-            if !obj.contains_key(name) {
-                return Err(format!("missing field: {path}.{name}"));
-            }
-        }
-    }
-    for (key, value) in obj {
-        if let Some(subrule) = properties.get(key) {
-            validate_value(subrule, value, &format!("{path}.{key}"))?;
-        } else if rule.get("additionalProperties") == Some(&Value::Bool(false)) {
-            return Err(format!("unknown field: {path}.{key}"));
-        }
+    let validator = compiled_schema(schema)?;
+    if let Some(error) = validator.iter_errors(args).next() {
+        return Err(format!(
+            "invalid tool arguments at {}: {}",
+            error.instance_path(),
+            error
+        ));
     }
     Ok(())
 }

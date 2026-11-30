@@ -39,7 +39,7 @@ fn valid_run_id(s: &str) -> bool {
 }
 impl Worker {
     fn new(path: PathBuf) -> Result<Self, String> {
-        let root = Workspace::new(path)?;
+        let root = Workspace::owner(path)?;
         let guard = ClientScratchGuard::acquire(&root)?;
         // No other cooperating Client worker can own this scratch while
         // recovery runs; never touch the Host's regular tmp/run-* entries.
@@ -136,6 +136,20 @@ impl Worker {
                 register_workspace_reads(&mut tools, &scoped)?;
                 register_run_file_tools(&mut tools, &run.files)?;
                 register_terminal_sessions(&mut tools, run.terminals.clone(), run.cancel.clone())?;
+                for retired in [
+                    "file_list",
+                    "file_search",
+                    "file_delete",
+                    "file_move",
+                    "file_copy",
+                    "code_read",
+                    "code_search",
+                    "calculator",
+                    "current_time",
+                    "csv_aggregate",
+                ] {
+                    tools.take(retired);
+                }
                 let tool = tools
                     .take(name)
                     .ok_or_else(|| format!("unsupported remote tool: {name}"))?;

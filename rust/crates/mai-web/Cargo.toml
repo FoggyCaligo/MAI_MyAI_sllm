@@ -4,21 +4,34 @@ default-run = "mai-web"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Loopback-only preview HTTP bridge for existing MAI UI"
+description = "Native HTTP server and remote worker for the preserved MAI UI"
 
 [dependencies]
 mai-runtime = { path = "../mai-runtime" }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 tower-http = { version = "0.6", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+dotenvy = "0.15"
+dunce = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+subtle = "2"
+base64 = "0.22"
+tempfile = "3"
+fs2 = "0.4"
+chrono = "0.4"
+tower = { version = "0.5", features = ["util"] }
+
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -81,6 +81,16 @@ fn config() -> Config {
         memory_write: false,
         memory_auto_recall: false,
         aside: None,
+        chat_db: None,
+        login_db: None,
+        upload_root: None,
+        voice: assets::VoiceConfig::default(),
+        remote_binaries: HashMap::new(),
+        history_limit: 16,
+        model_timeout: Duration::from_secs(500),
+        inline_tool_chars: 8000,
+        guard_limits: (5, 5),
+        resource_minimums: (6144, 1024),
     }
 }
 fn owner() -> User {
@@ -88,6 +98,7 @@ fn owner() -> User {
         user_id: "login-owner".into(),
         user_pw: "secret".into(),
         db_id: "stable-owner".into(),
+        trial: false,
     }
 }
 
@@ -403,12 +414,13 @@ async fn explicit_recall_updates_next_model_request_and_new_turn_starts_empty() 
         );
         assert!(!calls[2]["messages"].to_string().contains("bob secret"));
         let messages = calls[2]["messages"].as_array().unwrap();
-        assert_eq!(messages[4]["tool_call_id"], "call-tool_manual");
-        assert_eq!(messages[6]["tool_call_id"], "call-memory_search");
-        assert!(messages[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("current message and current tool results"));
+        let tools: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tools[0]["tool_call_id"], "call-tool_manual");
+        assert_eq!(tools[1]["tool_call_id"], "call-memory_search");
+        assert!(messages.iter().any(|m| m["role"] == "system"
+            && m["content"]
+                .as_str()
+                .is_some_and(|v| v.contains("current message and current tool results"))));
     }
     let id = submit_text(&app, "another turn").await;
     wait_for(&app, &id, false).await;
@@ -610,5 +622,53 @@ async fn job_cancellation_stops_an_open_stream_without_memory_postprocessing() {
     assert!(result["memory_update"].is_null());
     assert_eq!(result["stream_progress"]["complete"], false);
     assert_eq!(fake.calls.lock().await.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn completed_web_answer_survives_restart_and_is_used_as_model_history() {
+    let (dir, mut app, fake, server) = fixture(false, r#"{"facts":[]}"#).await;
+    let path = dir.path().join("durable-chat.sqlite3");
+    app.store = Some(Arc::new(store::Store::open(&path).unwrap()));
+    Arc::make_mut(&mut app.config).chat_db = Some(path);
+    let id = submit_text(&app, "첫 질문").await;
+    let answer = wait_for(&app, &id, false).await;
+    assert_eq!(answer["status"], "completed");
+    let cfg = (*app.config).clone();
+    let supervisor = app.supervisor.clone();
+    drop(app);
+    let mut restored = App::new(cfg, vec![owner()]).unwrap();
+    restored.supervisor = supervisor;
+    restored
+        .data
+        .lock()
+        .await
+        .sessions
+        .insert("auth".into(), owner().user_id);
+    let old = restored
+        .data
+        .lock()
+        .await
+        .jobs
+        .get(&id)
+        .unwrap()
+        .snapshot(&id);
+    assert_eq!(old["response"]["answer"], "answer ready");
+    let second = submit_text(&restored, "다음 질문").await;
+    assert_eq!(
+        wait_for(&restored, &second, false).await["status"],
+        "completed"
+    );
+    let calls = fake.calls.lock().await;
+    let messages = calls.last().unwrap()["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "user" && m["content"] == "첫 질문"));
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["content"] == "answer ready"));
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "user" && m["content"] == "다음 질문"));
     server.abort();
 }

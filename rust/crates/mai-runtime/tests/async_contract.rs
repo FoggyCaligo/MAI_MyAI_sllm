@@ -7,6 +7,96 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn complete_schema_validation_rejects_external_refs_and_accepts_nullable_values() {
+    let schema = json!({"type":"object","properties":{"value":{"type":["string","null"]},"count":{"type":"integer","minimum":1}},"required":["value","count"],"additionalProperties":false});
+    assert!(validate_arguments(&schema, &json!({"value":null,"count":1})).is_ok());
+    assert!(validate_arguments(&schema, &json!({"value":"x","count":0})).is_err());
+    for reference in [
+        "https://example.com/never-fetch-schema.json",
+        "file:///never-read-schema.json",
+    ] {
+        let mut r = Registry::new();
+        let mut t = sample_tool(Duration::ZERO, Duration::from_secs(1));
+        t.schema.parameters = json!({"type":"object","properties":{"x":{"$ref":reference}}});
+        assert!(r.register(t).is_err());
+    }
+}
+
+struct PagingModel {
+    stage: usize,
+}
+impl Model for PagingModel {
+    fn next<'a>(
+        &'a mut self,
+        history: &'a [mai_runtime::Message],
+        _available: &'a [ToolSchema],
+    ) -> BoxFuture<'a, Result<ModelStep, String>> {
+        let stage = self.stage;
+        self.stage += 1;
+        Box::pin(async move {
+            Ok(match stage {
+                0 => ModelStep::Calls(vec![Call {
+                    name: "tool_manual".into(),
+                    arguments: json!({"tools":["echo","tool_result_read"]}),
+                }]),
+                1 => invoke(json!({"text":"한글🙂".repeat(1000)})),
+                2 => {
+                    let result: Value =
+                        serde_json::from_str(&history.last().unwrap().content).unwrap();
+                    let page = &result["result"];
+                    assert_eq!(page["complete"], false);
+                    assert!(result["result"].to_string().chars().count() <= 1024);
+                    ModelStep::Calls(vec![Call {
+                        name: "tool_result_read".into(),
+                        arguments: json!({"result_id":page["result_id"],"offset":page["next_offset"],"limit":512}),
+                    }])
+                }
+                3 => {
+                    let result: Value =
+                        serde_json::from_str(&history.last().unwrap().content).unwrap();
+                    assert_eq!(result["ok"], true);
+                    assert!(result["result"]["offset"].as_u64().unwrap() > 0);
+                    assert!(result["result"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("한글🙂"));
+                    ModelStep::Final("paged evidence read".into())
+                }
+                _ => panic!("unexpected model round"),
+            })
+        })
+    }
+}
+#[tokio::test]
+async fn engine_pages_large_model_result_but_preserves_original_audit_result() {
+    let mut engine = Engine::new(
+        PagingModel { stage: 0 },
+        registry(Duration::ZERO, Duration::from_secs(1)),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_tool_result_limit(1024)
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let out = engine
+        .run("read full evidence", &CancellationToken::new(), &tx)
+        .await
+        .unwrap();
+    drop(tx);
+    assert_eq!(out.rounds, 4);
+    let mut raw = false;
+    while let Some(e) = rx.recv().await {
+        if let Event::Tool { name, result, .. } = e {
+            if name == "echo" {
+                assert_eq!(result["echo"], "한글🙂".repeat(1000));
+                raw = true;
+            }
+        }
+    }
+    assert!(raw);
+}
+
 struct FakeModel {
     steps: VecDeque<ModelStep>,
     seen: Vec<Vec<String>>,
@@ -153,7 +243,7 @@ async fn timeout_of_tool_is_failure_event_not_success() {
     )
     .unwrap();
     let (_, events) = run(&mut engine, &CancellationToken::new()).await;
-    assert!(events.iter().any(|x| matches!(x,Event::Tool{name,ok:false,result} if name=="echo" && result.to_string().contains("timed out"))));
+    assert!(events.iter().any(|x| matches!(x,Event::Tool{name,ok:false,result,..} if name=="echo" && result.to_string().contains("timed out"))));
 }
 #[tokio::test]
 async fn model_timeout_prevents_final() {
@@ -246,7 +336,10 @@ async fn newly_activated_tool_is_not_callable_in_same_model_round() {
     let calls: Vec<_> = events
         .iter()
         .filter_map(|e| {
-            if let Event::Tool { name, ok, result } = e {
+            if let Event::Tool {
+                name, ok, result, ..
+            } = e
+            {
                 (name == "echo").then_some((*ok, result.clone()))
             } else {
                 None
@@ -423,4 +516,83 @@ async fn tool_free_runs_advertise_no_invalid_empty_enum_activation_schema() {
             .answer,
         "done"
     );
+}
+
+struct GuardModel {
+    round: usize,
+    fail: bool,
+    change: bool,
+}
+impl Model for GuardModel {
+    fn next<'a>(
+        &'a mut self,
+        _: &'a [mai_runtime::Message],
+        _: &'a [ToolSchema],
+    ) -> BoxFuture<'a, Result<ModelStep, String>> {
+        self.round += 1;
+        let round = self.round;
+        let step = if !self.fail && self.change && round > 41 {
+            ModelStep::Final("done".into())
+        } else {
+            let call = if round == 1 {
+                Call {
+                    name: "tool_manual".into(),
+                    arguments: json!({"tools":["echo"]}),
+                }
+            } else {
+                Call {
+                    name: "echo".into(),
+                    arguments: json!({"text": if self.change { round.to_string() } else {"unchanged".into()} }),
+                }
+            };
+            ModelStep::Calls(vec![call])
+        };
+        Box::pin(async move { Ok(step) })
+    }
+}
+#[tokio::test]
+async fn repeated_identical_failures_stop_before_executing_another_unchanged_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let executed = count.clone();
+    let mut tools = Registry::new();
+    tools.register(Tool{schema:ToolSchema{name:"echo".into(),description:"probe".into(),parameters:json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})},timeout:Duration::from_secs(1),invoke:Arc::new(move |_|{executed.fetch_add(1,Ordering::SeqCst);Box::pin(async{Err("denied".into())})})}).unwrap();
+    let mut engine = Engine::new(
+        GuardModel {
+            round: 0,
+            fail: true,
+            change: false,
+        },
+        tools,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    assert!(matches!(
+        engine.run("test", &CancellationToken::new(), &tx).await,
+        Err(mai_runtime::RunError::Guard(_))
+    ));
+    assert_eq!(count.load(Ordering::SeqCst), 5);
+}
+#[tokio::test]
+async fn changed_successful_calls_are_not_stopped_by_a_fixed_round_limit() {
+    let mut tools = Registry::new();
+    tools.register(Tool{schema:ToolSchema{name:"echo".into(),description:"probe".into(),parameters:json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})},timeout:Duration::from_secs(1),invoke:Arc::new(move |args|Box::pin(async move{Ok(args)}))}).unwrap();
+    let mut engine = Engine::new(
+        GuardModel {
+            round: 0,
+            fail: false,
+            change: true,
+        },
+        tools,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(128);
+    let outcome = engine
+        .run("test", &CancellationToken::new(), &tx)
+        .await
+        .unwrap();
+    assert_eq!(outcome.rounds, 42);
+    assert_eq!(outcome.answer, "done");
 }

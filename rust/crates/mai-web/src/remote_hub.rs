@@ -56,7 +56,7 @@ impl RemoteHub {
                 accepted_results: HashMap::new(),
             },
         );
-        Ok(json!({"session_id":id,"secret":secret}))
+        Ok(json!({"session_id":id,"secret":secret,"agent_secret":secret,"expires_in_seconds":180}))
     }
     pub async fn revoke_owner(&self, owner: &str, id: &str) -> Result<(), String> {
         let mut all = self.sessions.lock().await;
@@ -68,6 +68,27 @@ impl RemoteHub {
                 let _ = sender.send(Err("remote session revoked by owner".into()));
             }
         }
+        Ok(())
+    }
+    pub async fn status(&self, owner: &str, id: Option<&str>) -> Result<Value, String> {
+        let all = self.sessions.lock().await;
+        let found = if let Some(id) = id {
+            all.iter()
+                .find(|(key, s)| key.as_str() == id && s.owner == owner)
+        } else {
+            all.iter().find(|(_, s)| s.owner == owner)
+        };
+        match found {
+            Some((id, s)) => {
+                Ok(json!({"session_id":id,"connected":s.connected&&s.last_seen.elapsed()<LEASE}))
+            }
+            None if id.is_none() => Ok(json!({"session_id":null,"connected":false})),
+            None => Err("remote session not found".into()),
+        }
+    }
+    pub async fn authorize_download(&self, id: &str, secret: &str) -> Result<(), String> {
+        let mut all = self.sessions.lock().await;
+        authenticate(&mut all, id, secret)?;
         Ok(())
     }
     pub async fn belongs_to(&self, owner: &str, id: &str) -> bool {

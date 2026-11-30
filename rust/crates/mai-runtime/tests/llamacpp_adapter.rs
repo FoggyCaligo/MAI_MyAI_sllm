@@ -71,6 +71,55 @@ fn manual() -> Vec<ToolSchema> {
     }]
 }
 #[tokio::test]
+async fn private_image_parts_attach_only_to_current_user_and_survive_tool_round() {
+    let (host,task)=serve(vec![
+        json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"image-call","type":"function","function":{"name":"tool_manual","arguments":"{\"tools\":[\"echo\"]}"}}]}}]}),
+        json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]})
+    ]).await;
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}});
+    let mut model = LlamaCpp::new(config(host))
+        .unwrap()
+        .with_images(vec![image.clone()])
+        .unwrap()
+        .with_system_prompt("native policy".into())
+        .unwrap();
+    let mut history = vec![
+        Message {
+            role: Role::User,
+            content: "old question".into(),
+        },
+        Message {
+            role: Role::Assistant,
+            content: "old answer".into(),
+        },
+        Message {
+            role: Role::User,
+            content: "current picture".into(),
+        },
+    ];
+    assert!(matches!(
+        model.next(&history, &manual()).await.unwrap(),
+        ModelStep::Calls(_)
+    ));
+    history.push(Message {
+        role: Role::Tool,
+        content: json!({"name":"tool_manual","ok":true,"result":{"activated":true}}).to_string(),
+    });
+    model.next(&history, &manual()).await.unwrap();
+    let requests = task.await.unwrap();
+    for request in &requests {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "native policy");
+        assert_eq!(messages[1]["content"], "old question");
+        assert_eq!(messages[3]["content"][0]["text"], "current picture");
+        assert_eq!(messages[3]["content"][1], image);
+        assert_eq!(
+            messages.iter().filter(|m| m["content"].is_array()).count(),
+            1
+        );
+    }
+}
+#[tokio::test]
 async fn sends_correct_chat_payload_and_returns_final() {
     let (host,task)=serve(vec![json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"안녕"}}]})]).await;
     let mut model = LlamaCpp::new(config(host)).unwrap();
