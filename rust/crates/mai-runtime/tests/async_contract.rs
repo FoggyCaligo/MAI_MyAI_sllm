@@ -604,3 +604,87 @@ async fn changed_successful_calls_are_not_stopped_by_a_fixed_round_limit() {
     assert_eq!(outcome.rounds, 42);
     assert_eq!(outcome.answer, "done");
 }
+
+#[tokio::test]
+async fn terminal_effect_accepts_only_a_final_answer_after_success() {
+    for extra_call in [false, true] {
+        let mut r = registry(Duration::ZERO, Duration::from_secs(1));
+        r.mark_terminal("echo").unwrap();
+        let mut calls = vec![Call {
+            name: "echo".into(),
+            arguments: json!({"text":"accepted"}),
+        }];
+        if extra_call {
+            calls.push(Call {
+                name: "echo".into(),
+                arguments: json!({"text":"must not run"}),
+            });
+        }
+        let model = fake(
+            vec![
+                manual(),
+                ModelStep::Calls(calls),
+                ModelStep::Final("handoff accepted".into()),
+            ],
+            Duration::ZERO,
+        );
+        let mut engine = Engine::new(model, r, Duration::from_secs(1)).unwrap();
+        let (out, events) = run(&mut engine, &CancellationToken::new()).await;
+        if extra_call {
+            assert!(matches!(out, Err(mai_runtime::RunError::Guard(_))));
+        } else {
+            assert_eq!(out.unwrap().answer, "handoff accepted");
+            assert!(events
+                .iter()
+                .any(|e| matches!(e,Event::Round{number:3,callable}if callable.is_empty())));
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e,Event::Tool{name,..}if name=="echo"))
+                .count(),
+            1
+        );
+    }
+}
+#[tokio::test]
+async fn failed_terminal_effect_remains_recoverable_and_later_calls_after_success_are_refused() {
+    let mut r = Registry::new();
+    let mut tool = sample_tool(Duration::ZERO, Duration::from_secs(1));
+    tool.invoke = Arc::new(|_| Box::pin(async { Err("preflight refused".into()) }));
+    r.register(tool).unwrap();
+    r.mark_terminal("echo").unwrap();
+    let mut engine = Engine::new(
+        fake(
+            vec![
+                manual(),
+                invoke(json!({"text":"x"})),
+                ModelStep::Final("no restart".into()),
+            ],
+            Duration::ZERO,
+        ),
+        r,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(run(&mut engine, &CancellationToken::new()).await.0.is_ok());
+    let mut r = registry(Duration::ZERO, Duration::from_secs(1));
+    r.mark_terminal("echo").unwrap();
+    let mut engine = Engine::new(
+        fake(
+            vec![
+                manual(),
+                invoke(json!({"text":"accepted"})),
+                invoke(json!({"text":"forbidden"})),
+            ],
+            Duration::ZERO,
+        ),
+        r,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        run(&mut engine, &CancellationToken::new()).await.0,
+        Err(mai_runtime::RunError::Guard(_))
+    ));
+}

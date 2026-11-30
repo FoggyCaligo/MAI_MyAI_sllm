@@ -1,12 +1,10 @@
 //! Native MAI Web API. Loopback HTTP with explicitly configured HTTPS hosting.
 //! Existing HTML/JS is served unchanged from the preserved python/ tree.
 mod assets;
-mod config_env;
 mod gateway;
 mod hosting;
 #[cfg(test)]
 mod memory_tests;
-mod owned_processes;
 mod remote_hub;
 mod remote_ui;
 #[cfg(test)]
@@ -37,6 +35,7 @@ use mai_runtime::{
     workspace_tools::{register_workspace_reads, Workspace},
     BoxFuture, Engine, Event, Message, Registry, Role,
 };
+use mai_web::owned_processes;
 use remote_hub::RemoteHub;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -117,6 +116,7 @@ fn validate_users(users: &[User]) -> Result<(), String> {
 }
 #[derive(Clone)]
 struct Config {
+    manager: Option<mai_web::lifecycle::client::Client>,
     model: String,
     llama_url: String,
     llama_mode: BackendMode,
@@ -215,6 +215,8 @@ struct Data {
 }
 #[derive(Clone)]
 struct App {
+    shutdown: CancellationToken,
+    active_runs: Arc<std::sync::atomic::AtomicUsize>,
     store: Option<Arc<store::Store>>,
     login_limiter: Option<Arc<store::LoginLimiter>>,
     assets: Arc<assets::Assets>,
@@ -334,6 +336,8 @@ impl App {
             config.voice.clone(),
         )?);
         Ok(Self {
+            shutdown: CancellationToken::new(),
+            active_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             store,
             login_limiter,
             assets,
@@ -471,8 +475,25 @@ async fn home(State(app): State<App>) -> impl IntoResponse {
         "<script src=\"/static/resumable-chat.js\"></script>\n<script src=\"/static/new-chat.js\"></script>\n</body>",1);
     Html(html).into_response()
 }
-async fn health() -> Reply {
-    success(json!({"status":"ok","mode":"rust"}))
+async fn health(State(app): State<App>) -> Reply {
+    success(
+        json!({"status":"ok","mode":"rust","instance_id":app.config.manager.as_ref().map(|m|m.instance())}),
+    )
+}
+async fn managed_shutdown(State(app): State<App>, headers: HeaderMap) -> Reply {
+    let Some(manager) = &app.config.manager else {
+        return failure(StatusCode::NOT_FOUND, "native manager is not configured");
+    };
+    if !manager.authorized(headers.get("authorization").and_then(|v| v.to_str().ok()))
+        || headers.get("x-mai-instance").and_then(|v| v.to_str().ok()) != Some(manager.instance())
+    {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            "invalid native manager credentials",
+        );
+    }
+    app.shutdown.cancel();
+    success(json!({"accepted":true}))
 }
 async fn login_session(State(app): State<App>) -> Reply {
     let token = new_token();
@@ -923,7 +944,18 @@ struct RunJob {
     remote_session_id: Option<String>,
     cancel: CancellationToken,
 }
+struct RunCount(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for RunCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 async fn run_job(request: RunJob) {
+    request
+        .app
+        .active_runs
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _active = RunCount(request.app.active_runs.clone());
     let RunJob {
         app,
         id,
@@ -936,6 +968,15 @@ async fn run_job(request: RunJob) {
         remote_session_id,
         cancel,
     } = request;
+    let restart_ticket = Arc::new(Mutex::new(mai_web::lifecycle::client::RunRestart::default()));
+    let mut restart_guard = app
+        .config
+        .manager
+        .clone()
+        .filter(|_| app.is_owner(&user))
+        .map(|client| {
+            mai_web::lifecycle::client::RunGuard::new(client, id.clone(), restart_ticket.clone())
+        });
     let memory_user = match app.memory_user(&user) {
         Ok(owner) => owner,
         Err(error) => {
@@ -1116,6 +1157,14 @@ async fn run_job(request: RunJob) {
                 }
             }
             if app.is_owner(&user) {
+                if let Some(client) = &app.config.manager {
+                    mai_web::lifecycle::client::register(
+                        &mut tools,
+                        client.clone(),
+                        id.clone(),
+                        restart_ticket.clone(),
+                    )?;
+                }
                 assets::register_download(&mut tools, app.assets.clone())?;
                 register_switch(&mut tools, route.clone())?;
             }
@@ -1302,6 +1351,29 @@ async fn run_job(request: RunJob) {
             }
         }
     }
+    if let Some(guard) = &mut restart_guard {
+        let completed = app
+            .data
+            .lock()
+            .await
+            .jobs
+            .get(&id)
+            .is_some_and(|j| j.status == "completed");
+        let update = match guard.finish(completed).await {
+            Ok(value) => value,
+            Err(error) => Some(json!({"status":"failed","error":error,"result_confirmed":false})),
+        };
+        if let Some(update) = update {
+            if let Some(job) = app.data.lock().await.jobs.get_mut(&id) {
+                if let Some(response) = job.response.as_mut() {
+                    response["restart_update"] = update;
+                }
+                if let Err(error) = app.persist_job(&id, job) {
+                    job.error = Some(format!("restart handoff persistence: {error}"));
+                }
+            }
+        }
+    }
 }
 
 struct SupervisedExtractor {
@@ -1448,6 +1520,7 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/health", get(health))
+        .route("/internal/shutdown", post(managed_shutdown))
         .route("/login/session", get(login_session))
         .route("/login", post(login))
         .route("/me", get(me))
@@ -1475,19 +1548,9 @@ fn router(app: App) -> Router {
         .with_state(app)
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
-        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{} }
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let shutdown = owned_processes::signals()?;
     let root = settings::project_root()?;
     let mut loaded = settings::Loaded::load(&root, env::vars())?;
     if env::args().any(|a| a == "--init-memory") {
@@ -1522,23 +1585,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loaded.config.memory_write = true;
     }
     let mut managed = if env::args().any(|a| a == "--manage-llama") {
-        Some(settings::start_llama(&loaded).await?)
+        Some(
+            tokio::select! {_=shutdown.cancelled()=>return Err("startup cancelled".into()),result=settings::start_llama(&loaded)=>result?},
+        )
     } else {
         None
     };
-    let state = App::new(loaded.config, loaded.users).map_err(std::io::Error::other)?;
-    let mut hosting = hosting::start(&loaded.values, port).await?;
+    let mut state = App::new(loaded.config, loaded.users).map_err(std::io::Error::other)?;
+    state.shutdown = shutdown.clone();
+    let mut hosting = tokio::select! {_=shutdown.cancelled()=>return Err("startup cancelled".into()),result=hosting::start(&loaded.values, port)=>result?};
     eprintln!("{}", hosting.description);
     let shutdown_state = state.clone();
     eprintln!("MAI Rust listening on http://127.0.0.1:{port}");
+    if let Some(manager) = &state.config.manager {
+        manager.ready(port).await?;
+    }
     axum::serve(listener, router(state)).with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        shutdown.cancelled().await;
         let data=shutdown_state.data.lock().await;
         for job in data.jobs.values(){job.cancel.cancel();}
         drop(data);
         let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
         loop {
-            if !shutdown_state.data.lock().await.jobs.values().any(|j|matches!(j.status.as_str(),"pending"|"running")||j.memory_update.as_ref().is_some_and(|v|v["status"]=="pending")){break;}
+            if shutdown_state.active_runs.load(std::sync::atomic::Ordering::SeqCst)==0 && !shutdown_state.data.lock().await.jobs.values().any(|j|matches!(j.status.as_str(),"pending"|"running")||j.memory_update.as_ref().is_some_and(|v|v["status"]=="pending")){break;}
             if tokio::time::Instant::now()>=deadline{eprintln!("shutdown cleanup deadline exceeded; interrupted jobs will be recovered on restart");break;}
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1562,6 +1631,7 @@ mod tests {
         router(
             App::new(
                 Config {
+                    manager: None,
                     model: "test".into(),
                     llama_url: "http://127.0.0.1:0".into(),
                     llama_mode: BackendMode::Router,
@@ -1607,6 +1677,7 @@ mod tests {
     #[test]
     fn owner_terminal_defaults_to_process_workspace() {
         let config = Config {
+            manager: None,
             model: "test".into(),
             llama_url: "http://127.0.0.1:0".into(),
             llama_mode: BackendMode::Router,

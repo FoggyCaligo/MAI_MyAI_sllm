@@ -69,6 +69,7 @@ async fn chat(
 }
 fn config() -> Config {
     Config {
+        manager: None,
         model: "test".into(),
         llama_url: "http://127.0.0.1:0".into(),
         llama_mode: BackendMode::Router,
