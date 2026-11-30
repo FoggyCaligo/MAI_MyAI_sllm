@@ -18,8 +18,10 @@ fn main() {
         let mut stream = stream.unwrap();
         let mut buf = [0; 16384];
         let _ = stream.read(&mut buf);
-        let body =
-            format!("{{\"data\":[{{\"id\":\"{id}\",\"status\":{{\"value\":\"loaded\"}}}}]}}");
+        let body = format!(
+            "{{\"pid\":{},\"data\":[{{\"id\":\"{id}\",\"status\":{{\"value\":\"loaded\"}}}}]}}",
+            std::process::id()
+        );
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
     }
 }

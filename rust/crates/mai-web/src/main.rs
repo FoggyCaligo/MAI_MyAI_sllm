@@ -237,6 +237,7 @@ impl App {
             return Err("MAI_RUST_MAX_OUTPUT_TOKENS must be positive".into());
         }
         validate_users(&users)?;
+        mai_runtime::tool_results::Results::new(config.inline_tool_chars)?;
         if config.memory_auto_recall && config.memory_db.is_none() {
             return Err("MAI_RUST_MEMORY_DB_PATH required for automatic recall".into());
         }
@@ -261,8 +262,8 @@ impl App {
                 .map(|u| (u.db_id.clone(), Arc::new(Mutex::new(()))))
                 .collect(),
         );
-        // OWNER_USERS is currently the only authenticated user class. Owner
-        // terminal defaults to enabled, with the process cwd as workspace root
+        // Owner terminal defaults to enabled, with the process cwd as workspace root.
+        // Trial jobs receive only their private confined upload workspace.
         // unless MAI_RUST_WORKSPACE_ROOT provides an explicit alternative.
         let root = match (config.workspace_root.clone(), config.enable_terminal) {
             (Some(path), _) => Some(path),
@@ -1244,6 +1245,11 @@ async fn run_job(request: RunJob) {
             ) {
                 job.status = "failed".into();
                 job.error = Some(format!("chat persistence: {e}"));
+                if pending_memory.is_some() {
+                    job.memory_update = Some(
+                        json!({"status":"failed","error":"answer persistence failed; memory was not started"}),
+                    );
+                }
                 let _ = app.persist_job(&id, job);
                 return;
             }
@@ -1272,6 +1278,11 @@ async fn run_job(request: RunJob) {
             job.status = "failed".into();
             job.response = None;
             job.error = Some(format!("job persistence: {e}"));
+            if pending_memory.take().is_some() {
+                job.memory_update = Some(
+                    json!({"status":"failed","error":"completion persistence failed; memory was not started"}),
+                );
+            }
         }
     }
     drop(data);
@@ -1462,6 +1473,17 @@ fn router(app: App) -> Router {
         .with_state(app)
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = settings::project_root()?;
@@ -1506,7 +1528,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_state = state.clone();
     eprintln!("MAI Rust listening on http://127.0.0.1:{port}");
     axum::serve(listener, router(state)).with_graceful_shutdown(async move {
-        let _=tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         let data=shutdown_state.data.lock().await;
         for job in data.jobs.values(){job.cancel.cancel();}
         drop(data);

@@ -7,8 +7,8 @@
 | 영역 | 구현 | 검증과 제한 |
 | --- | --- | --- |
 | 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사 |
-| 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님 |
-| 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음 |
+| 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님. Linux SIGTERM으로 웹·게이트웨이·모델 자식 종료 및 포트 반환 검증 |
+| 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음. 대화/완료 저장 실패 시 기억 후처리 시작 차단 |
 | 기억 | 기존 Memory/Sentence_Breaker SQLite, 신규 스키마·계정 anchor 준비, 답변 후 사실 추출/저장 | 기존 파일 초기화 없음. 관리 실행 기본 쓰기, 명시한 읽기 전용 설정 우선. 실제 사용자 DB 백업·전환 리허설 필요 |
 | 파일·이미지 | 계정별 업로드/미리보기, 현재 질문의 이미지 payload, 임시 다운로드 링크 | 업로드32MiB, 이미지8개/합계8MiB, trial 경로 격리. 실제 vision GGUF 인식 품질은 미검증 |
 | 문서 | 일반 텍스트/CSV/PDF/DOCX/XLSX/PPTX 읽기, 기존 7개 문서 편집 작업 | 실제 파일을 생성→Rust 편집→별도 라이브러리 재개방. 병합 셀·서식·Korean XML·CP949 검증. OCR, 수식 재계산, 모든 Office 확장 기능 보존을 보장하지 않음 |
@@ -24,7 +24,7 @@
 
 ## 자동 검증
 
-- Linux 로컬: Rust 194개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0.
+- Linux 로컬: Rust 196개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. Windows는 Unix SIGTERM 전용1개가 제외됩니다.
 - 원본 음성 UI JavaScript 계약4개 통과. TTS 실패 후 STT 유지 계약 포함.
 - 실제 DOCX/XLSX/PPTX/PDF/CSV 상호운용5묶음 통과. 개발용 재현: `python rust/scripts/validate_documents.py`; `python-docx/openpyxl/python-pptx/reportlab/pypdf`가 필요하며 실행 본체의 의존성은 아닙니다.
 - Windows/Linux CI 결과는 해당 변경 PR의 Rust Core CI를 확인합니다.

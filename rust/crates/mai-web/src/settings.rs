@@ -261,6 +261,9 @@ pub struct ManagedLlama {
 }
 impl ManagedLlama {
     fn stop_tree(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         if let Some(pid) = self.child.id() {
             #[cfg(unix)]
             unsafe {

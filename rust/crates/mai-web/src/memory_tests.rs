@@ -672,3 +672,29 @@ async fn completed_web_answer_survives_restart_and_is_used_as_model_history() {
         .any(|m| m["role"] == "user" && m["content"] == "다음 질문"));
     server.abort();
 }
+
+#[tokio::test]
+async fn failed_chat_or_completion_storage_never_starts_memory_postprocessing() {
+    for fail_answer in [true, false] {
+        let (dir, mut app, fake, server) = fixture(true, r#"{"facts":["must not learn"]}"#).await;
+        let path = dir.path().join("chat.db");
+        app.store = Some(Arc::new(store::Store::open(&path).unwrap()));
+        let db = Connection::open(&path).unwrap();
+        if fail_answer {
+            db.execute_batch("CREATE TRIGGER reject_answer BEFORE INSERT ON web_chat_messages WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'test answer storage failure'); END;").unwrap();
+        } else {
+            db.execute_batch("CREATE TRIGGER reject_completion BEFORE UPDATE ON rust_chat_jobs WHEN json_extract(NEW.snapshot,'$.status')='completed' BEGIN SELECT RAISE(ABORT,'test completion storage failure'); END;").unwrap();
+        }
+        let id = submit(&app).await;
+        let result = wait_for(&app, &id, true).await;
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["memory_update"]["status"], "failed");
+        assert_eq!(fake.calls.lock().await.len(), 1);
+        let count: i64 = Connection::open(app.config.memory_db.as_ref().unwrap())
+            .unwrap()
+            .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        server.abort();
+    }
+}
