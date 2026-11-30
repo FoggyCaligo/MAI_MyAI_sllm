@@ -92,6 +92,8 @@ fn config() -> Config {
         inline_tool_chars: 8000,
         guard_limits: (5, 5),
         resource_minimums: (6144, 1024),
+        resource_guard: true,
+        resource_telemetry: None,
     }
 }
 fn owner() -> User {

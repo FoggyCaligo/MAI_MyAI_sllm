@@ -38,6 +38,7 @@ Git Bash / Linux:
 - Aside: 설치 후 `MAI_RUST_ENABLE_ASIDE=1`, 필요한 경우 `MAI_RUST_ASIDE_COMMAND`를 지정합니다.
 - 원격 워커: 현재 OS의 `mai-worker`를 서버 옆에서 자동으로 찾습니다. 다른 OS의 워커는 해당 OS에서 빌드한 뒤 `MAI_RUST_REMOTE_WINDOWS_BINARY` 또는 `MAI_RUST_REMOTE_LINUX_BINARY`로 지정합니다. 설치 UI는 native 바이너리를 내려줍니다.
 - 기억: 관리 실행은 답변 후 저장을 기본 활성화합니다. `MAI_RUST_MEMORY_WRITE=0`으로 읽기 전용을 지정할 수 있습니다. 외부 llama.cpp 수동 연결은 저장 설정을 명시합니다. 선택적 자동 회상은 `MAI_RUST_MEMORY_AUTO_RECALL=1`입니다.
+- RAM/VRAM: 기존 하한 설정과 `LLAMACPP_MEMORY_GUARD_ENABLED`를 읽습니다. 추론 중 RAM을 2초마다 `MAI_MEMORY/gpu_ram_safety.jsonl`에 기록합니다. [안전장치와 제한](rust/docs/memory-safety.md), [Python 툴·원격 워커 대조](rust/docs/tool-worker-audit.md)를 참조합니다.
 
 ## 개발 검증
 

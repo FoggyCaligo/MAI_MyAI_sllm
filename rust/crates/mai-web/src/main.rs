@@ -5,7 +5,6 @@ mod gateway;
 mod hosting;
 #[cfg(test)]
 mod memory_tests;
-mod remote_hub;
 mod remote_ui;
 #[cfg(test)]
 mod replacement_tests;
@@ -36,7 +35,7 @@ use mai_runtime::{
     BoxFuture, Engine, Event, Message, Registry, Role,
 };
 use mai_web::owned_processes;
-use remote_hub::RemoteHub;
+use mai_web::remote_hub::RemoteHub;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -139,6 +138,8 @@ struct Config {
     inline_tool_chars: usize,
     guard_limits: (usize, usize),
     resource_minimums: (u64, u64),
+    resource_guard: bool,
+    resource_telemetry: Option<PathBuf>,
 }
 struct PreAuth {
     until: Instant,
@@ -281,6 +282,8 @@ impl App {
         policy.mode = config.llama_mode;
         policy.min_ram_mib = config.resource_minimums.0;
         policy.min_vram_mib = config.resource_minimums.1;
+        policy.memory_guard_enabled = config.resource_guard;
+        policy.telemetry_path = config.resource_telemetry.clone();
         let supervisor = Arc::new(ModelSupervisor::new(policy, Arc::new(PhysicalRam))?);
         let store = config
             .chat_db
@@ -1592,6 +1595,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if managed.is_some() {
+        // The shared gateway records each HTTP inference once, including external clients.
+        loaded.config.resource_telemetry = None;
+    }
     let mut state = App::new(loaded.config, loaded.users).map_err(std::io::Error::other)?;
     state.shutdown = shutdown.clone();
     let mut hosting = tokio::select! {_=shutdown.cancelled()=>return Err("startup cancelled".into()),result=hosting::start(&loaded.values, port)=>result?};
@@ -1656,6 +1663,8 @@ mod tests {
                     inline_tool_chars: 8000,
                     guard_limits: (5, 5),
                     resource_minimums: (6144, 1024),
+                    resource_guard: true,
+                    resource_telemetry: None,
                 },
                 vec![User {
                     user_id: "owner".into(),
@@ -1701,6 +1710,8 @@ mod tests {
             inline_tool_chars: 8000,
             guard_limits: (5, 5),
             resource_minimums: (6144, 1024),
+            resource_guard: true,
+            resource_telemetry: None,
         };
         let app = App::new(config, vec![]).expect("owner workspace fallback");
         assert!(app.workspace.is_some());
