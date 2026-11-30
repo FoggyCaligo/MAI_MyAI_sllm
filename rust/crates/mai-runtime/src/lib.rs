@@ -89,6 +89,7 @@ pub struct Tool {
 #[derive(Default)]
 pub struct Registry {
     tools: BTreeMap<String, Tool>,
+    terminal: BTreeSet<String>,
 }
 
 impl Registry {
@@ -111,7 +112,16 @@ impl Registry {
 
     /// Move an existing tool definition for routing without re-declaring its schema.
     pub fn take(&mut self, name: &str) -> Option<Tool> {
+        self.terminal.remove(name);
         self.tools.remove(name)
+    }
+
+    pub fn mark_terminal(&mut self, name: &str) -> Result<(), String> {
+        if !self.tools.contains_key(name) {
+            return Err("terminal effect requires a registered tool".into());
+        }
+        self.terminal.insert(name.into());
+        Ok(())
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -244,6 +254,7 @@ impl<M: Model> Engine<M> {
         let mut audit_messages = messages.clone();
         let mut enabled = BTreeSet::new();
         let mut rounds = 0;
+        let mut terminal_called = false;
         let mut last_failure: Option<(String, String)> = None;
         let mut failure_streak = 0usize;
         let mut last_round = None;
@@ -257,7 +268,7 @@ impl<M: Model> Engine<M> {
             let callable_this_round = enabled.clone();
             // JSON Schema forbids enum=[]. A tool-free run has no activation
             // capability to advertise, rather than an invalid empty catalog.
-            let mut schemas = if self.registry.tools.is_empty() {
+            let mut schemas = if self.registry.tools.is_empty() || terminal_called {
                 Vec::new()
             } else {
                 vec![manual_schema(&self.registry)]
@@ -265,6 +276,7 @@ impl<M: Model> Engine<M> {
             schemas.extend(
                 enabled
                     .iter()
+                    .filter(|_| !terminal_called)
                     .filter_map(|name| self.registry.tools.get(name).map(|t| t.schema.clone())),
             );
             emit(
@@ -330,6 +342,9 @@ impl<M: Model> Engine<M> {
                     }
                     let mut observations = Vec::new();
                     for call in calls {
+                        if terminal_called {
+                            return self.finish_error(RunError::Guard("a terminal lifecycle operation must be followed only by the final answer".into()),events).await;
+                        }
                         if cancellation.is_cancelled() {
                             return self.finish_error(RunError::Cancelled, events).await;
                         }
@@ -373,6 +388,9 @@ impl<M: Model> Engine<M> {
                             Ok(value) => (true, value),
                             Err(reason) => (false, json!({"error":reason})),
                         };
+                        if ok && self.registry.terminal.contains(&name) {
+                            terminal_called = true;
+                        }
                         let observation =
                             json!({"call":fingerprint,"ok":ok,"result":value}).to_string();
                         observations.push(observation);

@@ -17,50 +17,8 @@ impl Loaded {
         root: &Path,
         environment: impl IntoIterator<Item = (String, String)>,
     ) -> Result<Self, String> {
-        let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-        let base = if root.join("settings.yaml").is_file() {
-            root.clone()
-        } else if root.join("python/settings.yaml").is_file() {
-            root.join("python")
-        } else {
-            root.clone()
-        };
-        let environment: BTreeMap<String, String> = environment.into_iter().collect();
-        let mut file_values = BTreeMap::new();
-        let mut values = BTreeMap::new();
-        let yaml = base.join("settings.yaml");
-        if yaml.exists() {
-            let text = std::fs::read_to_string(&yaml).map_err(|_| "cannot read settings.yaml")?;
-            let parsed: serde_yaml::Mapping =
-                serde_yaml::from_str(&text).map_err(|_| "invalid settings.yaml")?;
-            for (k, v) in parsed {
-                let Some(k) = k.as_str() else {
-                    return Err("settings.yaml keys must be strings".into());
-                };
-                let value = match v {
-                    serde_yaml::Value::String(s) => s,
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Null => continue,
-                    _ => return Err(format!("setting {k} must be scalar")),
-                };
-                values.insert(k.to_string(), value);
-            }
-        }
-        for path in [root.join("python/.env"), root.join(".env")] {
-            if path.is_file() {
-                let source = std::fs::read_to_string(&path)
-                    .map_err(|_| "cannot read UTF-8 .env (values omitted)")?;
-                let parsed = crate::config_env::parse(&source, &environment, &file_values)?;
-                for (k, v) in parsed {
-                    file_values.insert(k.clone(), v.clone());
-                    values.insert(k, v);
-                }
-            }
-        }
-        for (k, v) in environment {
-            values.insert(k, v);
-        }
+        let mai_web::configuration::RawSettings { root, base, values } =
+            mai_web::configuration::RawSettings::load(root, environment)?;
         let get =
             |key: &str, default: &str| values.get(key).cloned().unwrap_or_else(|| default.into());
         let path = |key: &str, default: &str| {
@@ -136,6 +94,7 @@ impl Loaded {
             }
         }
         let config = Config {
+            manager: mai_web::lifecycle::client::Client::from_settings(&values)?,
             inline_tool_chars: get("MAX_INLINE_TOOL_RESULT_CHARS", "8000")
                 .parse()
                 .map_err(|_| "invalid inline tool result limit")?,
@@ -525,6 +484,7 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
+    mai_web::owned_processes::parent_death(&mut command)?;
     drop(reservation);
     let child = command
         .spawn()

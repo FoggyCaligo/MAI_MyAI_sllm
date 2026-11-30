@@ -12,7 +12,7 @@ Use file_write(lifecycle="temporary") for intermediate scripts and scratch files
 "#;
     let role = if owner {
         r#"
-You are assisting an authenticated owner. Host filesystem access uses the server OS account's permissions. Workspace tools start on host for every new task. To use an authenticated connected client, first activate switch_workspace, then call target="client" once. Subsequent workspace-capable tools stay on client until another successful switch or task completion. Do not add location or session credentials to tool arguments. Public web, browser and memory services stay on host. A failed switch or disconnected client never authorizes fallback to host. Use the chosen machine's paths and shell; Bash is the default and PowerShell must be explicit.
+You are assisting an authenticated owner. Host filesystem access uses the server OS account's permissions. Workspace tools start on host for every new task. To use an authenticated connected client, first activate switch_workspace, then call target="client" once. Subsequent workspace-capable tools stay on client until another successful switch or task completion. Do not add location or session credentials to tool arguments. Public web, browser and memory services stay on host. A failed switch or disconnected client never authorizes fallback to host. Use the chosen machine's paths and shell; Bash is the default and PowerShell must be explicit. If restart is advertised, invoke it only for an explicit owner restart or applying completed changes. Finish writes and tests before restart, use it as the final tool operation, then report only the accepted handoff. update=true may fast-forward origin/dev; it never authorizes discarding local changes or updating main.
 "#
     } else {
         r#"

@@ -1,18 +1,42 @@
 ﻿param(
-    [ValidateSet('start','check','init-memory','test')][string]$Action = 'start',
-    [switch]$ExternalLlama
+    [ValidateSet('start','restart','update','stop','status','install','install-model','resolve-runtime','update-runtime','check','init-memory','test')][string]$Action='start',
+    [switch]$ExternalLlama,
+    [ValidateSet('ornith','gemma')][string]$Model='ornith'
 )
-$ErrorActionPreference = 'Stop'
-$manifest = Join-Path $PSScriptRoot 'rust/Cargo.toml'
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust cargo가 필요합니다.' }
-if ($Action -eq 'test') { & cargo test --workspace --locked --manifest-path $manifest; exit $LASTEXITCODE }
-if ($Action -eq 'start') {
+$ErrorActionPreference='Stop'
+$manifest=Join-Path $PSScriptRoot 'rust/Cargo.toml'
+$stage=$null
+try {
+    if ($Action -in @('restart','update','stop','status')) {
+        $commandFile=Join-Path $PSScriptRoot 'MAI_MEMORY/rust-manager.command'
+        if (-not (Test-Path -LiteralPath $commandFile)) { throw 'Native manager가 실행 중이 아닙니다. start로 실행하세요.' }
+        $active=[IO.File]::ReadAllText($commandFile,[Text.Encoding]::UTF8).TrimEnd([char[]]"`r`n")
+        $stage=Join-Path ([IO.Path]::GetTempPath()) ('mai-control-'+[Guid]::NewGuid())
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        $binary=Join-Path $stage 'mai-manager.exe'
+        Copy-Item -LiteralPath $active -Destination $binary
+        $options=@()
+        if ($Action -eq 'update') { $Action='restart'; $options=@('--update') }
+        & $binary $Action --root $PSScriptRoot @options
+        exit $LASTEXITCODE
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust cargo가 필요합니다.' }
+    if ($Action -in @('install','install-model','resolve-runtime','update-runtime')) { & cargo run --release --locked --manifest-path $manifest -p mai-web --bin mai-manager -- $Action --root $PSScriptRoot --model $Model; exit $LASTEXITCODE }
+    if ($Action -eq 'test') { & cargo test --workspace --locked --manifest-path $manifest; exit $LASTEXITCODE }
+    if ($Action -in @('check','init-memory')) { & cargo run --release --locked --manifest-path $manifest -p mai-web --bin mai-web -- --root $PSScriptRoot "--$Action"; exit $LASTEXITCODE }
     & cargo build --release --locked --manifest-path $manifest -p mai-web --bins
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-$arguments = @('run','--release','--locked','--manifest-path',$manifest,'-p','mai-web','--','--root',$PSScriptRoot)
-if ($Action -eq 'init-memory') { $arguments += '--init-memory' }
-elseif ($Action -eq 'check') { $arguments += '--check' }
-elseif (-not $ExternalLlama) { $arguments += '--manage-llama' }
-& cargo @arguments
-exit $LASTEXITCODE
+    $options=@(); $resume=@()
+    if ($ExternalLlama) { $options=@('--external-llama') }
+    while ($true) {
+        $stage=Join-Path ([IO.Path]::GetTempPath()) ('mai-supervisor-'+[Guid]::NewGuid())
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        & cargo run --quiet --release --locked --manifest-path $manifest -p mai-web --bin mai-manager -- stage --root $PSScriptRoot --directory $stage
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & (Join-Path $stage 'mai-manager.exe') supervise --root $PSScriptRoot @options @resume
+        $code=$LASTEXITCODE
+        Remove-Item -LiteralPath $stage -Recurse -Force; $stage=$null
+        if ($code -ne 75) { exit $code }
+        $resume=@('--resume')
+    }
+} finally { if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force } }

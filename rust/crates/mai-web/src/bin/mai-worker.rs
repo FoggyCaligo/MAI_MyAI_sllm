@@ -1,7 +1,5 @@
 //! Experimental Rust remote native worker. Connects outward to an HTTPS MAI
 //! server, never exposes an inbound listener. Credentials from environment only.
-#[path = "../owned_processes.rs"]
-mod owned_processes;
 use mai_runtime::{
     client_scratch::ClientScratchGuard,
     file_mutations::{register_run_file_tools, RunFiles},
@@ -10,6 +8,7 @@ use mai_runtime::{
     workspace_tools::{register_workspace_reads, Workspace},
     Registry,
 };
+use mai_web::owned_processes;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use std::{collections::HashMap, env, path::PathBuf, sync::Arc, time::Duration};

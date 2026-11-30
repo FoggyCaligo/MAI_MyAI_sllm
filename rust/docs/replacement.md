@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사. 다른 포트라도 동일 데이터 디렉터리의 중복 서버 실행은 OS lease로 차단 |
 | 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님. Linux 프로세스 그룹·Windows Job Object 소유권. Router가 먼저 죽어도 MAI 종료 시 모델 손자까지 정리하는 실제 native 프로세스 시험 |
+| 실행 관리·설치 | 독립 Rust 관리자, owner `restart`, `dev` fast-forward, 바이너리 재빌드·교체, llama.cpp/GGUF·mmproj 설치 | 새 PID/instance의 `/health`까지 확인한 뒤 재시작 완료 기록. 임시 파일/응답 저장 실패 시 인계 차단. 다운로드 SHA-256 검증, 기존 런타임 백업. [동작·명령](native-lifecycle.md) |
 | 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음. 대화/완료 저장 실패 시 기억 후처리 시작 차단 |
 | 기억 | 기존 Memory/Sentence_Breaker SQLite, 신규 스키마·계정 anchor 준비, 답변 후 사실 추출/저장 | 기존 파일 초기화 없음. 관리 실행 기본 쓰기, 명시한 읽기 전용 설정 우선. 실제 사용자 DB 백업·전환 리허설 필요 |
 | 파일·이미지 | 계정별 업로드/미리보기, 현재 질문의 이미지 payload, 임시 다운로드 링크 | 업로드32MiB, 이미지8개/합계8MiB, trial 경로 격리. 실제 vision GGUF 인식 품질은 미검증 |
@@ -24,18 +25,25 @@
 
 ## 자동 검증
 
-- Linux 로컬: Rust 201개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
+- Linux 로컬: Rust 214개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
 - 원본 음성 UI JavaScript 계약4개 통과. TTS 실패 후 STT 유지 계약 포함.
 - 실제 DOCX/XLSX/PPTX/PDF/CSV 상호운용5묶음 통과. 개발용 재현: `python rust/scripts/validate_documents.py`; `python-docx/openpyxl/python-pptx/reportlab/pypdf`가 필요하며 실행 본체의 의존성은 아닙니다.
 - Windows/Linux CI 결과는 해당 변경 PR의 Rust Core CI를 확인합니다.
 - 이전 실제 Qwen3-0.6B Q8 CPU 시험은 [기존 기록](validation/gguf-live-20261130.json)을 참조합니다. 그 결과를 이번 신규 모델 관리자/이미지/음성의 실제 검증으로 대체하지 않습니다.
 
-## 전체 대체 판정에 남은 작업
+## 남은 코드 이관
 
-1. 사용자 Windows/RX6800XT/Ornith 9B에서 native 자동 실행→로그인→대화→도구→모델 전환→취소→종료의 실기 검증. 모든 추론 클라이언트가 공유 게이트웨이를 사용하는지도 확인합니다.
-2. 실제 사용자 DB 백업/스키마/계정 anchor·대화·사실 저장 동등성, Python으로 되돌리는 리허설. 기존 파일은 삭제하지 않습니다.
-3. 실제 마이크/VAD/vision GGUF, Android 브라우저, 외부 터널과 Windows↔Linux 워커 검증.
-4. GGUF·llama.cpp·Whisper 자산 설치/갱신, 독립 재시작 coordinator 및 owner `restart` 도구. 현재는 설치된 바이너리/모델로 실행하며 Ctrl+C 후 launcher로 재실행합니다.
-5. OpenAI/Anthropic/OpenRouter cloud provider, 전체 벤치마크의 native 실행/채점, 동일 하드웨어 성능·메모리 비교. 현재 Rust 서버는 `LLM_BACKEND=llamacpp`를 명시적으로 요구합니다.
+1. OpenAI/Anthropic/OpenRouter cloud provider. 현재 Rust 서버는 `LLM_BACKEND=llamacpp`를 명시적으로 요구합니다.
+2. 전체 벤치마크의 native 실행·채점과 성능/메모리 측정 어댑터.
+3. whisper.cpp/Silero VAD 서버·자산 자동 설치. 현재 로컬 음성 HTTP 어댑터는 준비된 별도 서버에 연결합니다.
 
-위 항목이 남아 있으므로 전체 Python 삭제나 무조건적인 운영 전환 완료를 선언하지 않습니다. 실행 오류나 미지원 기능은 다른 구현으로 조용히 우회하지 않습니다.
+## 사용자 실기 검증
+
+사용자 요청에 따라 아래 실험은 사용자가 진행하며, 코드 이관을 막는 조건으로 두지 않습니다.
+
+- Windows/RX6800XT/Ornith 9B: 시작→로그인→대화→도구→모델 전환→취소→종료, 공유 게이트웨이와 메모리 사용량.
+- 실제 사용자 DB 백업/계정 anchor·대화·기억 저장, Python으로 되돌리는 리허설.
+- 실제 마이크/VAD/vision GGUF, Android 브라우저, 외부 터널과 Windows↔Linux 워커.
+- 실제 네트워크·자산을 사용한 설치·갱신 및 같은 하드웨어에서의 성능 비교.
+
+Python 소스와 사용자 파일은 보존합니다. 남은 코드를 지원한다고 표시하거나 실행 실패를 다른 구현으로 조용히 우회하지 않습니다.

@@ -1,0 +1,32 @@
+{
+  "ornith": {
+    "directory": "ornith_1.5_9b_Q8",
+    "artifacts": [
+      {
+        "filename": "Ornith-1.5-9B-Q8_0.gguf",
+        "url": "https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q8_0.gguf",
+        "sha256": "22086870b009dbe9815ee752c48a82de930118a7c5ce5599590892ae03b8b010"
+      },
+      {
+        "filename": "mmproj-Ornith-1.5-9B-BF16.gguf",
+        "url": "https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/resolve/main/mmproj-Ornith-1.5-9B-BF16.gguf",
+        "sha256": "626f9f90627402a6bf4a999111d0fbd69b5fcca7aa8ba089d69e5f10e8858e1d"
+      }
+    ]
+  },
+  "gemma": {
+    "directory": "gemma4_12b_Q4",
+    "artifacts": [
+      {
+        "filename": "gemma-4-12b-it-qat-q4_0.gguf",
+        "url": "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/main/gemma-4-12b-it-qat-q4_0.gguf",
+        "sha256": "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b"
+      },
+      {
+        "filename": "mmproj-gemma-4-12b-it-qat-q4_0.gguf",
+        "url": "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/main/mmproj-gemma-4-12b-it-qat-q4_0.gguf",
+        "sha256": "cb018338a7538a9814d994bfe54644c71eb7ed54e31eae2f721e45fd3c260da7"
+      }
+    ]
+  }
+}
