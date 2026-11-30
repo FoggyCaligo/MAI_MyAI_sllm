@@ -1,0 +1,9 @@
+# Local credentials and application data; the preserved Python tree has its own rules.
+.env
+.env.*
+!.env.example
+/MAI_MEMORY/
+/mai_uploads/
+/rust/target/
+/portable/portable-runtimes/
+/portable/portable-models/

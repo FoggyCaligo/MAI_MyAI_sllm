@@ -1,53 +1,25 @@
 # MAI Rust 재구성
 
-이 저장소는 기존 MAI를 **Rust 네이티브 런타임으로 단계적으로 이식 중**입니다. 기존 전체 프로젝트는 `../python/`에 보존되어 있으며, Web UI는 `../python/mai/app/static/`의 **원본 파일을 그대로 사용합니다**.
+기존 Web UI를 유지하면서 서버·Agent·기억·도구·원격 워커를 Rust로 옮기고 있습니다. 현재 실행 방법과 지원 범위는 [루트 안내](../README.md), 세부 계약과 남은 전환 조건은 [대체 진행 상태](docs/replacement.md)를 기준으로 봅니다. 아래 Turn 기록은 당시 상태를 보존한 이력입니다.
 
-## 현재 Rust workspace
+## 현재 구성
 
-- `crates/mai-runtime`: 정식 비동기 Agent Core. 지연 도구 활성화(`tool_manual`), JSON 인자 검증의 제한된 부분집합, CancellationToken, model/tool timeout, 이벤트 채널, 채팅 히스토리 입력.
-- `crates/mai-runtime/src/llamacpp.rs`: 외부 llama.cpp router의 OpenAI-compatible `/v1/chat/completions` 클라이언트. tool call ID 및 결과 대응, 잘못된 JSON·절단 응답 거부. Web 채팅은 **증분 SSE 스트리밍**과 기존 UI 진행 필드를 지원한다. 완성 JSON 응답 호환 경로도 유지한다.
-- `crates/mai-web`: **127.0.0.1 로컬 전용 개발 미리보기**. 기존 UI를 읽어 제공하고 preauth login, bearer session, `/models`, `/chat/jobs`, `/chat/jobs/active`, `/chat/jobs/{id}`, `/session/{id}`의 첫 호환 경로를 제공.
-- 중복 동기식 `mai-core` crate는 제거. 초기 구현은 Git 이력에서 복구 가능.
-- 코어·메모리·파일·터미널은 네이티브 구현이다. MCP는 사용자가 요청한 **Aside 브라우저 연결에만** 선택적으로 사용하며, Verifier·mcp_memorizer는 포함하지 않는다.
+- `mai-runtime`: 비동기 Agent, 실제 llama.cpp 스트리밍, 전체 JSON Schema 인자 검증, 반복 실패 보호, 지연 도구 활성화, 긴 결과 재조회.
+- `mai-web`: 기존 UI 정적 제공, 계정·대화·작업 SQLite, 업로드·이미지·음성·원격 API, 설정 로더, native llama.cpp 실행과 공유 추론 게이트웨이.
+- `mai-worker`: 지속 Bash 세션, Host/Client 공통 native 도구, 실행별 임시 파일 정리, 중복 요청 재실행 차단.
+- MCP 연결은 사용자가 요청한 Aside 브라우저에만 선택적으로 사용합니다. Verifier와 mcp_memorizer는 포함하지 않습니다.
 
-## 테스트
+## 검증
 
 ```bash
-cd "$(git rev-parse --show-toplevel)/rust"
 cargo fmt --all -- --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-`Cargo.lock`을 Git에 추적합니다.
+실제 GGUF 검증은 [연결 안내](docs/gguf-connection.md)를 따로 봅니다. 이번 변경의 HTTP fixture 테스트는 실제 모델 추론·GPU·마이크·외부 터널 성공을 의미하지 않습니다.
 
-## 로컬 HTTP 미리보기 (실서비스에 사용하지 말 것)
-
-실제 MAI와 포트가 겹치지 않도록 **기본 포트 8100**을 사용합니다. Rust 서버는 코드상 loopback `127.0.0.1`에만 바인딩하므로 Tailscale Funnel / Cloudflare / 외부 프록시로 노출하지 마세요. 기존 `OWNER_USERS` 값과 실제 로드된 llama.cpp 모델 ID가 필요합니다. Rust 서버는 아직 `.env`를 자동 로드하지 않습니다.
-
-Git Bash 예제 (계정과 모델 값은 본인 환경에 맞춰 설정):
-
-```bash
-cd "$(git rev-parse --show-toplevel)/rust"
-export OWNER_USERS='[{"user_id":"test-owner","user_pw":"test-only-password","db_id":"test-db"}]'
-export MAI_RUST_MODEL='실제로_로드된_모델_ID'
-export LLAMACPP_HOST='http://127.0.0.1:8080'
-cargo run -p mai-web
-```
-
-브라우저에서 `http://127.0.0.1:8100/`을 열 수 있으나, **기존 UI 기능 전체가 작동한다고 보장하지 않습니다**. 임시 테스트용 자격증명을 사용하고, 실제 데이터를 이 서버로 옮기지 마세요.
-
-## 아직 지원하지 않는 동작
-
-- llama.cpp 모델 자동 다운로드와 llama.cpp 프로세스 실행/갱신은 미구현. 단일 상주/모델 선택과 RAM/VRAM 사전 검증은 Rust ModelSupervisor에 첫 구현이 있지만, 공유 게이트웨이 및 실제 GPU 검증은 아직 완료되지 않았습니다.
-- Native Tools 전체와 상세 tool_manual 카탈로그, 반복 도구 실패 가드. Host/Client 워커·임시파일 정리·중복 실행 차단은 구현했으며 실제 PC 간 장시간 검증과 Windows 프로세스 수명 관리 보완은 남아 있다.
-- 기존 DB의 채팅 이력, trial 계정, 로그인 보안 정책 전체, 업로드/이미지, 다운로드 링크, STT/TTS·음성 API, cloud model providers. Working Graph/경로 병합·자동 회상은 첫 구현을 마쳤으며 실제 설치 DB의 전체 동등성 검증은 남아 있다.
-- 실제 GGUF/브라우저에서의 스트리밍 실기 검증과 API payload 전체 동등성. SSE와 thinking 진행의 HTTP 계약은 Turn 17에서 연결했다.
-- Windows 실제 환경 통합시험 및 benchmark. Sentence_Breaker 분절·학습은 Turn 14에서 Rust로 이식했으며 실제 설치 DB를 사용한 검증은 남아 있다.
-
-이 버전의 `mai-web`은 **메모리 내 세션/채팅/작업 상태**를 유지하므로 서버를 재시작하면 해당 상태가 사라집니다. 장기기억 SQLite 접근은 명시적인 경로 설정이 필요하며 기본은 읽기 전용입니다. Turn 14의 개발용 쓰기 설정을 켜면 장기기억 후처리를 수행합니다. 프로덕션 대체 전 데이터·인증·자원 보호를 완성해야 합니다.
-
-공식 구현 기준선: `docs/blueprint/behavior-test-spec.md`, `docs/blueprint/core-unification.md`.
+## 이전 구현 기록
 
 ## Turn 04 — ModelSupervisor와 첫 Native Tools (2026-11-15)
 

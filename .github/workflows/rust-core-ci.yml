@@ -1,14 +1,20 @@
 name: Rust Core CI
 on:
   push:
-    branches: [rewrite/rust-core-20261114, dev]
+    branches: [rewrite/rust-core-20261114, rewrite/rust-replacement-20261130, dev]
     paths:
       - 'rust/**'
+      - 'mai.sh'
+      - 'mai.ps1'
+      - '.env.example'
       - '.github/workflows/rust-core-ci.yml'
   pull_request:
     branches: [dev]
     paths:
       - 'rust/**'
+      - 'mai.sh'
+      - 'mai.ps1'
+      - '.env.example'
       - '.github/workflows/rust-core-ci.yml'
   workflow_dispatch:
 
@@ -33,6 +39,13 @@ jobs:
       - name: Test
         working-directory: rust
         run: cargo test --workspace --locked
+      - name: Existing voice UI contracts
+        shell: bash
+        run: |
+          node python/tests/test_voice_input_ui.cjs
+          node python/tests/test_voice_web_speech_ui.cjs
+          node python/tests/test_voice_continuous_listening_ui.cjs
+          node python/tests/test_voice_web_speech_startup_fallback.cjs
       - name: Clippy
         working-directory: rust
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -256,7 +256,7 @@ async fn real_gguf_stream_tools_memory_and_cancel() {
     let probe = uuid::Uuid::new_v4().to_string();
     let (tool,events,_)=run(config.clone(),
         "This is a protocol test. First activate read_probe through tool_manual. Activation only enables the function and does not return the probe value. Then call read_probe with {}. Only after read_probe returns, repeat its probe_value exactly. Never invent a probe value.",Some(&probe)).await.unwrap();
-    assert!(events.iter().any(|e|matches!(e,Event::Tool{name,ok:true,result} if name=="read_probe" && result["probe_value"]==probe)),"real model did not execute the native probe: {events:?}");
+    assert!(events.iter().any(|e|matches!(e,Event::Tool{name,ok:true,result,..} if name=="read_probe" && result["probe_value"]==probe)),"real model did not execute the native probe: {events:?}");
     assert!(
         tool.answer.contains(&probe),
         "model did not consume the native tool result: {}",

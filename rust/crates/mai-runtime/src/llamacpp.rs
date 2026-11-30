@@ -1,6 +1,6 @@
 //! OpenAI-compatible llama.cpp chat adapter.
 //! Deliberately uses the existing llama.cpp HTTP process, not libllama FFI.
-//! The selected model MUST be loaded by the future ModelSupervisor first.
+//! The selected model MUST be loaded by the ModelSupervisor first.
 //! Incremental SSE is enabled by attaching a bounded progress observer.
 use crate::{
     native_memory::MemorySession,
@@ -54,6 +54,8 @@ pub struct LlamaCpp {
     progress: Option<watch::Sender<StreamProgress>>,
     inference_round: usize,
     tool_selection: Option<ToolSelection>,
+    images: Vec<Value>,
+    system_prompt: Option<String>,
 }
 
 impl LlamaCpp {
@@ -87,6 +89,8 @@ impl LlamaCpp {
             progress: None,
             inference_round: 0,
             tool_selection: None,
+            images: vec![],
+            system_prompt: None,
         })
     }
 
@@ -108,6 +112,28 @@ impl LlamaCpp {
             return Err("attach streaming before inference".into());
         }
         self.progress = Some(progress);
+        Ok(self)
+    }
+    pub fn with_system_prompt(mut self, prompt: String) -> Result<Self, String> {
+        if self.consumed != 0 || prompt.trim().is_empty() {
+            return Err("nonempty initial system prompt required".into());
+        }
+        self.system_prompt = Some(prompt);
+        Ok(self)
+    }
+    pub fn with_images(mut self, images: Vec<Value>) -> Result<Self, String> {
+        if self.consumed != 0
+            || images.len() > 8
+            || images.iter().any(|v| {
+                v["type"] != "image_url"
+                    || v["image_url"]["url"]
+                        .as_str()
+                        .is_none_or(|s| !s.starts_with("data:image/"))
+            })
+        {
+            return Err("invalid initial image input".into());
+        }
+        self.images = images;
         Ok(self)
     }
     pub fn set_tool_selection(&mut self, selection: ToolSelection) {
@@ -290,14 +316,20 @@ impl LlamaCpp {
                     "initial model history requires user/assistant turns ending in user".into(),
                 );
             }
-            for message in next {
+            for (index, message) in next.iter().enumerate() {
                 let role = if message.role == Role::User {
                     "user"
                 } else {
                     "assistant"
                 };
-                self.wire
-                    .push(json!({"role":role,"content":message.content}));
+                let content = if index == next.len() - 1 && !self.images.is_empty() {
+                    let mut parts = vec![json!({"type":"text","text":message.content})];
+                    parts.extend(self.images.clone());
+                    Value::Array(parts)
+                } else {
+                    json!(message.content)
+                };
+                self.wire.push(json!({"role":role,"content":content}));
             }
         } else {
             if next.len() != self.pending.len() {
@@ -353,6 +385,9 @@ impl LlamaCpp {
             })
             .collect();
         let mut messages = Vec::new();
+        if let Some(policy) = &self.system_prompt {
+            messages.push(json!({"role":"system","content":policy}));
+        }
         if let Some(memory) = &self.memory {
             messages.push(json!({"role":"system","content":TEMPORAL_PRECEDENCE}));
             let graph = memory.graph()?;

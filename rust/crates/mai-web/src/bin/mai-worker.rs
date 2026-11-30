@@ -1,5 +1,7 @@
 //! Experimental Rust remote native worker. Connects outward to an HTTPS MAI
 //! server, never exposes an inbound listener. Credentials from environment only.
+#[path = "../owned_processes.rs"]
+mod owned_processes;
 use mai_runtime::{
     client_scratch::ClientScratchGuard,
     file_mutations::{register_run_file_tools, RunFiles},
@@ -39,7 +41,7 @@ fn valid_run_id(s: &str) -> bool {
 }
 impl Worker {
     fn new(path: PathBuf) -> Result<Self, String> {
-        let root = Workspace::new(path)?;
+        let root = Workspace::owner(path)?;
         let guard = ClientScratchGuard::acquire(&root)?;
         // No other cooperating Client worker can own this scratch while
         // recovery runs; never touch the Host's regular tmp/run-* entries.
@@ -136,6 +138,20 @@ impl Worker {
                 register_workspace_reads(&mut tools, &scoped)?;
                 register_run_file_tools(&mut tools, &run.files)?;
                 register_terminal_sessions(&mut tools, run.terminals.clone(), run.cancel.clone())?;
+                for retired in [
+                    "file_list",
+                    "file_search",
+                    "file_delete",
+                    "file_move",
+                    "file_copy",
+                    "code_read",
+                    "code_search",
+                    "calculator",
+                    "current_time",
+                    "csv_aggregate",
+                ] {
+                    tools.take(retired);
+                }
                 let tool = tools
                     .take(name)
                     .ok_or_else(|| format!("unsupported remote tool: {name}"))?;
@@ -484,6 +500,7 @@ async fn run_worker() -> Result<(), String> {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    owned_processes::install()?;
     run_worker().await.map_err(std::io::Error::other)?;
     Ok(())
 }

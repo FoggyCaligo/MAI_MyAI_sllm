@@ -144,14 +144,8 @@ fn write_file(run: &RunFiles, args: &Value, scratch: &Path) -> Result<Value, Str
     if content.len() > 2_000_000 {
         return Err("write exceeds 2 MB limit".into());
     }
-    if args
-        .get("encoding")
-        .and_then(Value::as_str)
-        .unwrap_or("utf-8")
-        != "utf-8"
-    {
-        return Err("only UTF-8 writes are implemented".into());
-    }
+    let encoding = args["encoding"].as_str().unwrap_or("utf-8");
+    let mut bytes = crate::documents::encode(content, encoding)?;
     let temporary = match args
         .get("lifecycle")
         .and_then(Value::as_str)
@@ -183,9 +177,17 @@ fn write_file(run: &RunFiles, args: &Value, scratch: &Path) -> Result<Value, Str
     }
     let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing parent")?)
         .map_err(|e| e.to_string())?;
-    staged
-        .write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ps1"))
+        && encoding.eq_ignore_ascii_case("utf-8")
+        && !bytes.starts_with(b"\xef\xbb\xbf")
+    {
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend_from_slice(&bytes);
+        bytes = bom;
+    }
+    staged.write_all(&bytes).map_err(|e| e.to_string())?;
     if existed {
         let permissions = fs::metadata(&path)
             .map_err(|e| e.to_string())?
@@ -199,7 +201,7 @@ fn write_file(run: &RunFiles, args: &Value, scratch: &Path) -> Result<Value, Str
         .persist(&path)
         .map_err(|e| format!("atomic write: {e}"))?;
     Ok(
-        json!({"path":path.to_string_lossy(),"bytes":content.len(),"created":!existed,
+        json!({"path":path.to_string_lossy(),"bytes":bytes.len(),"created":!existed,
         "lifecycle":if temporary{"temporary"}else if existed{"existing"}else{"persistent"}}),
     )
 }
@@ -336,6 +338,8 @@ fn add(
 /// Register write/move/copy/delete/edit capabilities for exactly one active run.
 /// Do not register unscoped code_edit alongside this scoped version.
 pub fn register_run_file_tools(registry: &mut Registry, run: &Arc<RunFiles>) -> Result<(), String> {
+    let doc_run = run.clone();
+    registry.register(Tool{schema:ToolSchema{name:"document_edit".into(),description:"Atomically edit an existing DOCX paragraph/table cell, XLSX cell, PPTX text shape, PDF page rotation/deletion, or CSV cell using an explicit action. Indices are 1-based. No arbitrary PDF text editing.".into(),parameters:crate::documents::schema()},timeout:Duration::from_secs(60),invoke:Arc::new(move|args|{let run=doc_run.clone();Box::pin(async move{tokio::task::spawn_blocking(move||run.mutate(&args,|run,args,scratch|{let(src,dst)=crate::documents::edit_paths(&run.workspace,args)?;run.resolve(&src.to_string_lossy(),scratch)?;run.resolve(&dst.to_string_lossy(),scratch)?;crate::documents::edit_file(&src,&dst,args)})).await.map_err(|e|e.to_string())?})})})?;
     add(
         registry,
         run,
@@ -558,6 +562,7 @@ mod tests {
             registry.names(),
             vec![
                 "code_edit",
+                "document_edit",
                 "file_copy",
                 "file_delete",
                 "file_move",

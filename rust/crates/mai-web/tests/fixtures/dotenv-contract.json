@@ -1,0 +1,177 @@
+[
+  {
+    "id": "unquoted-json",
+    "source": "OWNER_USERS=[{\"user_id\":\"u\",\"user_pw\":\"abc$secret_pw!$(touch nope)\",\"db_id\":\"s\"}]\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "OWNER_USERS": "[{\"user_id\":\"u\",\"user_pw\":\"abc$secret_pw!$(touch nope)\",\"db_id\":\"s\"}]"
+    }
+  },
+  {
+    "id": "single-json",
+    "source": "OWNER_USERS='[{\"user_id\":\"u\",\"user_pw\":\"abc$secret_pw!\"}]'\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "OWNER_USERS": "[{\"user_id\":\"u\",\"user_pw\":\"abc$secret_pw!\"}]"
+    }
+  },
+  {
+    "id": "double-json",
+    "source": "OWNER_USERS=\"[{\\\"user_id\\\":\\\"u\\\",\\\"user_pw\\\":\\\"abc$pw\\\"}]\"\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "OWNER_USERS": "[{\"user_id\":\"u\",\"user_pw\":\"abc$pw\"}]"
+    }
+  },
+  {
+    "id": "comments",
+    "source": "A=a # ignored\nB=b#literal\nC=\"c#literal\" # ignored\nD= # comment\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "a",
+      "B": "b#literal",
+      "C": "c#literal",
+      "D": "# comment"
+    }
+  },
+  {
+    "id": "escapes",
+    "source": "A='one\\'two\\\\three\\nfour' \nB=\"one\\ntwo\\tthree\\afour\\\\five\\\"six\\'seven\\v\\b\\f\\q\"",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "one'two\\three\\nfour",
+      "B": "one\ntwo\tthree\u0007four\\five\"six'seven\u000b\b\f\\q"
+    }
+  },
+  {
+    "id": "paths",
+    "source": "A=C:\\new\\test\\file\nB='C:\\new\\test\\file'\nC=\"C:\\new\\test\\file\"",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "C:\\new\\test\\file",
+      "B": "C:\\new\\test\\file",
+      "C": "C:\new\test\file"
+    }
+  },
+  {
+    "id": "whitespace",
+    "source": "\n export A = value\r\n B=\r\nNOVALUE\r\n# comment\r\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "value",
+      "B": ""
+    }
+  },
+  {
+    "id": "multiline",
+    "source": "A='first\n둘째'\nB=\"line\n다음\"\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "first\n둘째",
+      "B": "line\n다음"
+    }
+  },
+  {
+    "id": "unicode",
+    "source": "한글=문자🙂\nA='한글 # text'\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "한글": "문자🙂",
+      "A": "한글 # text"
+    }
+  },
+  {
+    "id": "interpolation",
+    "source": "A=first\nB=${A}/$A/${ABSENT:-default}/${ABSENT}\nC=${SET:-unused}\nD=${EMPTY:-unused}\n",
+    "environment": {
+      "SET": "environment",
+      "EMPTY": ""
+    },
+    "previous": {},
+    "expected": {
+      "A": "first",
+      "B": "first/$A/default/",
+      "C": "environment",
+      "D": ""
+    }
+  },
+  {
+    "id": "environment-wins",
+    "source": "A=local\nB=${A}\n",
+    "environment": {
+      "A": "process"
+    },
+    "previous": {},
+    "expected": {
+      "A": "local",
+      "B": "process"
+    }
+  },
+  {
+    "id": "invalid-expansion-literal",
+    "source": "A=${BROKEN:literal}/${UNFINISHED/$name/$$\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "${BROKEN:literal}/${UNFINISHED/$name/$$"
+    }
+  },
+  {
+    "id": "empty-expansion",
+    "source": "A=${}/${:-default}\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "/default"
+    }
+  },
+  {
+    "id": "quoted-expansion",
+    "source": "A=base\nB='${A}/$A'\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "base",
+      "B": "base/$A"
+    }
+  },
+  {
+    "id": "export-key",
+    "source": "export=literal\nexport KEY=yes\n'quoted key'=value\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "export": "literal",
+      "KEY": "yes",
+      "quoted key": "value"
+    }
+  },
+  {
+    "id": "final-no-newline",
+    "source": "A=value",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "value"
+    }
+  },
+  {
+    "id": "quoted-inline",
+    "source": "A='text'#comment\nB=\"text\"#comment\n",
+    "environment": {},
+    "previous": {},
+    "expected": {
+      "A": "text",
+      "B": "text"
+    }
+  }
+]
