@@ -241,6 +241,7 @@ impl<M: Model> Engine<M> {
             role: Role::User,
             content: prompt.into(),
         });
+        let mut audit_messages = messages.clone();
         let mut enabled = BTreeSet::new();
         let mut rounds = 0;
         let mut last_failure: Option<(String, String)> = None;
@@ -304,6 +305,10 @@ impl<M: Model> Engine<M> {
                         role: Role::Assistant,
                         content: answer.clone(),
                     });
+                    audit_messages.push(Message {
+                        role: Role::Assistant,
+                        content: answer.clone(),
+                    });
                     emit(
                         events,
                         Event::Final {
@@ -314,7 +319,7 @@ impl<M: Model> Engine<M> {
                     return Ok(Outcome {
                         answer,
                         rounds,
-                        messages,
+                        messages: audit_messages,
                     });
                 }
                 ModelStep::Calls(calls) => {
@@ -394,6 +399,10 @@ impl<M: Model> Engine<M> {
                                 return self.finish_error(RunError::Guard(reason), events).await
                             }
                         };
+                        audit_messages.push(Message {
+                            role: Role::Tool,
+                            content: json!({"name":name,"ok":ok,"result":value}).to_string(),
+                        });
                         messages.push(Message {
                             role: Role::Tool,
                             content: json!({"name":name,"ok":ok,"result":model_value}).to_string(),

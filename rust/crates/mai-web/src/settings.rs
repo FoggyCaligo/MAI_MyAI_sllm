@@ -25,6 +25,8 @@ impl Loaded {
         } else {
             root.clone()
         };
+        let environment: BTreeMap<String, String> = environment.into_iter().collect();
+        let mut file_values = BTreeMap::new();
         let mut values = BTreeMap::new();
         let yaml = base.join("settings.yaml");
         if yaml.exists() {
@@ -47,9 +49,11 @@ impl Loaded {
         }
         for path in [root.join("python/.env"), root.join(".env")] {
             if path.is_file() {
-                let it = dotenvy::from_path_iter(&path).map_err(|_| "cannot read .env")?;
-                for item in it {
-                    let (k, v) = item.map_err(|_| "invalid .env syntax (values omitted)")?;
+                let source = std::fs::read_to_string(&path)
+                    .map_err(|_| "cannot read UTF-8 .env (values omitted)")?;
+                let parsed = crate::config_env::parse(&source, &environment, &file_values)?;
+                for (k, v) in parsed {
+                    file_values.insert(k.clone(), v.clone());
                     values.insert(k, v);
                 }
             }
@@ -649,6 +653,23 @@ mod tests {
         std::fs::write(d.path().join(".env"), "OWNER_USERS=top-secret-invalid\n").unwrap();
         let error = Loaded::load(d.path(), []).err().unwrap();
         assert!(!error.contains("top-secret"));
+    }
+    #[test]
+    fn shipped_env_example_can_be_loaded_without_altering_json_credentials() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join(".env"),
+            include_str!("../../../../.env.example"),
+        )
+        .unwrap();
+        let loaded = Loaded::load(
+            d.path(),
+            [("MAI_RUST_MODEL".into(), "fixture-model".into())],
+        )
+        .unwrap();
+        assert_eq!(loaded.users[0].user_id, "owner");
+        assert_eq!(loaded.users[0].user_pw, "change-me");
+        assert_eq!(loaded.port, 8000);
     }
     #[tokio::test]
     async fn managed_native_router_uses_real_config_and_closes_owned_process() {

@@ -85,6 +85,14 @@ async fn engine_pages_large_model_result_but_preserves_original_audit_result() {
         .unwrap();
     drop(tx);
     assert_eq!(out.rounds, 4);
+    let original = out
+        .messages
+        .iter()
+        .filter(|m| m.role == mai_runtime::Role::Tool)
+        .map(|m| serde_json::from_str::<Value>(&m.content).unwrap())
+        .find(|m| m["name"] == "echo")
+        .unwrap();
+    assert_eq!(original["result"]["echo"], "한글🙂".repeat(1000));
     let mut raw = false;
     while let Some(e) = rx.recv().await {
         if let Event::Tool { name, result, .. } = e {

@@ -6,14 +6,14 @@
 
 | 영역 | 구현 | 검증과 제한 |
 | --- | --- | --- |
-| 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사 |
+| 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사 |
 | 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님. Linux 프로세스 그룹·Windows Job Object 소유권. Router가 먼저 죽어도 MAI 종료 시 모델 손자까지 정리하는 실제 native 프로세스 시험 |
 | 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음. 대화/완료 저장 실패 시 기억 후처리 시작 차단 |
 | 기억 | 기존 Memory/Sentence_Breaker SQLite, 신규 스키마·계정 anchor 준비, 답변 후 사실 추출/저장 | 기존 파일 초기화 없음. 관리 실행 기본 쓰기, 명시한 읽기 전용 설정 우선. 실제 사용자 DB 백업·전환 리허설 필요 |
 | 파일·이미지 | 계정별 업로드/미리보기, 현재 질문의 이미지 payload, 임시 다운로드 링크 | 업로드32MiB, 이미지8개/합계8MiB, trial 경로 격리. 실제 vision GGUF 인식 품질은 미검증 |
 | 문서 | 일반 텍스트/CSV/PDF/DOCX/XLSX/PPTX 읽기, 기존 7개 문서 편집 작업 | 실제 파일을 생성→Rust 편집→별도 라이브러리 재개방. 병합 셀·서식·Korean XML·CP949 검증. OCR, 수식 재계산, 모든 Office 확장 기능 보존을 보장하지 않음 |
 | 코드 | Tree-sitter 기반 Python/JS/TS/TSX/C/C++/Java/Go/Rust/Ruby 심볼 | AST·위치 기반 조회. 지원하지 않는 언어·문법 오류는 명시적 실패 |
-| Agent | native 역할 프롬프트, JSON Schema, 반복 실패/무진행 보호, 결과 페이지 재조회 | 단순 문자열로 사용자 의도/권한을 판단하지 않음. 결과 원문은 실행별64MiB 한도, Unicode offset. 감사 로그는 원래 결과 유지 |
+| Agent | native 역할 프롬프트, JSON Schema, 반복 실패/무진행 보호, 결과 페이지 재조회 | 단순 문자열로 사용자 의도/권한을 판단하지 않음. 결과 원문은 실행별64MiB 한도, Unicode offset. 감사 로그와 사실 추출은 원래 결과 유지 |
 | 검색·시세 | native DuckDuckGo HTML 검색, 공개 웹 읽기, Naver Finance 원문 값/단위/시각 | 로컬/사설/예약 주소와 redirect를 검사. 제공자 challenge·스키마 오류는 실패로 표시. 이 환경의 공개 DNS 차단으로 live 응답 검증은 실패했으며 성공으로 집계하지 않음 |
 | 브라우저 | 선택적 Aside MCP | 기존 명시적 활성화 설정 유지. 네이티브 코어/기억에 MCP 도입 없음 |
 | 음성 | 기존 브라우저 STT/TTS, native whisper.cpp `/inference` 전사·VAD 전송 | 원본 UI 테스트4개, 무음/잘못된 응답/미설정 계약. 실제 녹음·whisper 모델·Silero VAD·Android 마이크 검증 필요 |
@@ -24,7 +24,7 @@
 
 ## 자동 검증
 
-- Linux 로컬: Rust 196개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
+- Linux 로컬: Rust 200개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
 - 원본 음성 UI JavaScript 계약4개 통과. TTS 실패 후 STT 유지 계약 포함.
 - 실제 DOCX/XLSX/PPTX/PDF/CSV 상호운용5묶음 통과. 개발용 재현: `python rust/scripts/validate_documents.py`; `python-docx/openpyxl/python-pptx/reportlab/pypdf`가 필요하며 실행 본체의 의존성은 아닙니다.
 - Windows/Linux CI 결과는 해당 변경 PR의 Rust Core CI를 확인합니다.

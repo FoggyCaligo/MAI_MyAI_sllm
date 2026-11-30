@@ -1,6 +1,7 @@
 //! Native MAI Web API. Loopback HTTP with explicitly configured HTTPS hosting.
 //! Existing HTML/JS is served unchanged from the preserved python/ tree.
 mod assets;
+mod config_env;
 mod gateway;
 mod hosting;
 #[cfg(test)]
