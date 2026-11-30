@@ -1,5 +1,7 @@
 //! Experimental Rust remote native worker. Connects outward to an HTTPS MAI
 //! server, never exposes an inbound listener. Credentials from environment only.
+#[path = "../owned_processes.rs"]
+mod owned_processes;
 use mai_runtime::{
     client_scratch::ClientScratchGuard,
     file_mutations::{register_run_file_tools, RunFiles},
@@ -498,6 +500,7 @@ async fn run_worker() -> Result<(), String> {
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    owned_processes::install()?;
     run_worker().await.map_err(std::io::Error::other)?;
     Ok(())
 }

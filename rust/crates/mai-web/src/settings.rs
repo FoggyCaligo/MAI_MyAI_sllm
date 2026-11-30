@@ -255,28 +255,31 @@ pub fn project_root() -> Result<PathBuf, String> {
 }
 pub struct ManagedLlama {
     child: tokio::process::Child,
+    tree: Option<u32>,
     _lock: std::fs::File,
     _preset: tempfile::TempDir,
     gateway: tokio::task::JoinHandle<()>,
 }
 impl ManagedLlama {
     fn stop_tree(&mut self) {
+        let Some(pid) = self.tree.take() else {
+            return;
+        };
+        #[cfg(windows)]
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        if let Some(pid) = self.child.id() {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("taskkill.exe")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 }
@@ -496,10 +499,13 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
         .stdout(std::fs::File::create(logs.join("router.stdout.log")).map_err(|e| e.to_string())?)
         .stderr(std::fs::File::create(logs.join("router.stderr.log")).map_err(|e| e.to_string())?)
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     drop(reservation);
     let child = command
         .spawn()
         .map_err(|e| format!("cannot start llama-server: {e}"))?;
+    let tree = child.id();
     let gateway = tokio::spawn(crate::gateway::serve(
         gateway_listener,
         supervisor.clone(),
@@ -507,6 +513,7 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
     ));
     let mut managed = ManagedLlama {
         child,
+        tree,
         _lock: lock,
         _preset: preset,
         gateway,
@@ -631,7 +638,9 @@ mod tests {
         assert!(!d.path().join("bad").exists());
         assert_eq!(
             s.config.chat_db.unwrap(),
-            d.path().join("python/MAI_MEMORY/chat.sqlite3")
+            std::fs::canonicalize(d.path().join("python"))
+                .unwrap()
+                .join("MAI_MEMORY/chat.sqlite3")
         );
     }
     #[test]

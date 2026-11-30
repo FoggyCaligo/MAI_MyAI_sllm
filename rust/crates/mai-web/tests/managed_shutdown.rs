@@ -1,6 +1,6 @@
 //! Real native server/child process lifecycle, with a test-only HTTP upstream.
 //! The synthetic GGUF header is not a language model or an inference test.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use std::{
     net::TcpListener,
     process::{Child, Command, Stdio},
@@ -24,10 +24,10 @@ fn pair() -> u16 {
     panic!("free neighboring ports unavailable")
 }
 #[tokio::test]
-async fn sigterm_shuts_down_native_web_gateway_and_owned_model_process() {
+async fn signal_or_forced_exit_reclaims_web_gateway_model_and_grandchild() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let probe = root.join("router-probe");
+    let probe = root.join(format!("router-probe{}", std::env::consts::EXE_SUFFIX));
     assert!(Command::new("rustc")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -45,6 +45,12 @@ async fn sigterm_shuts_down_native_web_gateway_and_owned_model_process() {
     let web_port = loop {
         let p = pair();
         if p != model_port && p != model_port + 1 && p + 1 != model_port {
+            break p;
+        }
+    };
+    let grandchild_port = loop {
+        let p = pair();
+        if ![web_port, model_port, model_port + 1].contains(&p) {
             break p;
         }
     };
@@ -69,6 +75,7 @@ async fn sigterm_shuts_down_native_web_gateway_and_owned_model_process() {
             .env("LLAMACPP_MAIN_GGUF_PATH", &gguf)
             .env("LLAMACPP_GGUF_DIRECTORY", root.join("models"))
             .env("MAI_MIN_AVAILABLE_RAM_MIB", "1")
+            .env("MAI_TEST_GRANDCHILD_PORT", grandchild_port.to_string())
             .env("REMOTE_HOSTING_PROVIDER", "none")
             .env("VOICE_STT_PROVIDER", "web_speech")
             .stdin(Stdio::null())
@@ -112,15 +119,53 @@ async fn sigterm_shuts_down_native_web_gateway_and_owned_model_process() {
         .await
         .unwrap();
     assert!(catalog["pid"].as_u64().is_some());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", grandchild_port)).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A router crash must not leave its model child behind when MAI exits.
+    #[cfg(unix)]
+    assert_eq!(
+        unsafe { libc::kill(catalog["pid"].as_u64().unwrap() as i32, libc::SIGKILL) },
+        0
+    );
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{
+                OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE,
+            },
+        };
+        let handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            catalog["pid"].as_u64().unwrap() as u32,
+        );
+        assert!(!handle.is_null());
+        assert_ne!(TerminateProcess(handle, 1), 0);
+        assert_eq!(WaitForSingleObject(handle, 5000), 0);
+        CloseHandle(handle);
+    }
+    #[cfg(unix)]
     assert_eq!(
         unsafe { libc::kill(process.0.id() as i32, libc::SIGTERM) },
         0
     );
+    #[cfg(windows)]
+    process.0.kill().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(exit) = process.0.try_wait().unwrap() {
                 assert!(
-                    exit.success(),
+                    exit.success() == cfg!(unix),
                     "{}",
                     std::fs::read_to_string(&logs).unwrap()
                 );
@@ -131,10 +176,17 @@ async fn sigterm_shuts_down_native_web_gateway_and_owned_model_process() {
     })
     .await
     .unwrap();
-    for port in [web_port, model_port, model_port + 1] {
-        assert!(
-            TcpListener::bind(("127.0.0.1", port)).is_ok(),
-            "port {port} remained occupied"
-        );
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if [web_port, model_port, model_port + 1, grandchild_port]
+                .iter()
+                .all(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("owned process ports remained occupied");
 }
