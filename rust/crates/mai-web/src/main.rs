@@ -1511,6 +1511,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Bind first so a second server cannot load an additional model.
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let _server_lease = settings::server_lease(&loaded)?;
     owned_processes::install()?;
     if env::args().any(|a| a == "--manage-llama")
         && (loaded.config.memory_write || !loaded.values.contains_key("MAI_RUST_MEMORY_WRITE"))

@@ -6,7 +6,7 @@
 
 | 영역 | 구현 | 검증과 제한 |
 | --- | --- | --- |
-| 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사 |
+| 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사. 다른 포트라도 동일 데이터 디렉터리의 중복 서버 실행은 OS lease로 차단 |
 | 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님. Linux 프로세스 그룹·Windows Job Object 소유권. Router가 먼저 죽어도 MAI 종료 시 모델 손자까지 정리하는 실제 native 프로세스 시험 |
 | 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음. 대화/완료 저장 실패 시 기억 후처리 시작 차단 |
 | 기억 | 기존 Memory/Sentence_Breaker SQLite, 신규 스키마·계정 anchor 준비, 답변 후 사실 추출/저장 | 기존 파일 초기화 없음. 관리 실행 기본 쓰기, 명시한 읽기 전용 설정 우선. 실제 사용자 DB 백업·전환 리허설 필요 |
@@ -24,7 +24,7 @@
 
 ## 자동 검증
 
-- Linux 로컬: Rust 200개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
+- Linux 로컬: Rust 201개 통과, 실제 GGUF 전용1개는 이번 변경에서 실행하지 않음. 포맷·Clippy 경고0. 종료 시험은 Linux SIGTERM, Windows 강제 종료와 Job Object 정리를 각각 확인합니다.
 - 원본 음성 UI JavaScript 계약4개 통과. TTS 실패 후 STT 유지 계약 포함.
 - 실제 DOCX/XLSX/PPTX/PDF/CSV 상호운용5묶음 통과. 개발용 재현: `python rust/scripts/validate_documents.py`; `python-docx/openpyxl/python-pptx/reportlab/pypdf`가 필요하며 실행 본체의 의존성은 아닙니다.
 - Windows/Linux CI 결과는 해당 변경 PR의 Rust Core CI를 확인합니다.

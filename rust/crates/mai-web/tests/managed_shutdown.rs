@@ -24,6 +24,92 @@ fn pair() -> u16 {
     panic!("free neighboring ports unavailable")
 }
 #[tokio::test]
+async fn separate_ports_cannot_recover_or_mutate_another_live_servers_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |port: u16| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mai-web"));
+        c.arg("--root")
+            .arg(dir.path())
+            .env(
+                "OWNER_USERS",
+                r#"[{"user_id":"fixture","user_pw":"test-only","db_id":"stable"}]"#,
+            )
+            .env("TRIAL_USERS", "[]")
+            .env("LLM_BACKEND", "llamacpp")
+            .env("MAI_RUST_MODEL", "fixture")
+            .env("MAI_RUST_PORT", port.to_string())
+            .env("LLAMACPP_HOST", "http://127.0.0.1:9")
+            .env("MAI_RUST_LLAMA_MODE", "direct")
+            .env("VOICE_STT_PROVIDER", "web_speech")
+            .env("REMOTE_HOSTING_PROVIDER", "none")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    };
+    let first_port = pair();
+    let second_port = loop {
+        let p = pair();
+        if p != first_port {
+            break p;
+        }
+    };
+    let mut first = Process(make(first_port).spawn().unwrap());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if client
+                .get(format!("http://127.0.0.1:{first_port}/health"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            assert!(first.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut second = Process(make(second_port).spawn().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = second.0.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("second server was not rejected");
+    assert!(first.0.try_wait().unwrap().is_none());
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let mut replacement = Process(make(second_port).spawn().unwrap());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if client
+                .get(format!("http://127.0.0.1:{second_port}/health"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            assert!(replacement.0.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("server lease did not release after process exit");
+}
+#[tokio::test]
 async fn signal_or_forced_exit_reclaims_web_gateway_model_and_grandchild() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

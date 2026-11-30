@@ -264,6 +264,26 @@ pub struct ManagedLlama {
     _preset: tempfile::TempDir,
     gateway: tokio::task::JoinHandle<()>,
 }
+pub fn server_lease(loaded: &Loaded) -> Result<std::fs::File, String> {
+    use fs2::FileExt;
+    let parent = loaded
+        .config
+        .chat_db
+        .as_ref()
+        .and_then(|p| p.parent())
+        .ok_or("chat data directory required")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join("rust-web.lock"))
+        .map_err(|e| e.to_string())?;
+    file.try_lock_exclusive()
+        .map_err(|_| "another Rust MAI process owns this data directory")?;
+    Ok(file)
+}
 impl ManagedLlama {
     fn stop_tree(&mut self) {
         let Some(pid) = self.tree.take() else {
