@@ -219,7 +219,7 @@ impl Loaded {
                 whisper_url: values.get("MAI_RUST_WHISPER_URL").cloned(),
             },
         };
-        let port = get("MAI_RUST_PORT", &get("MAI_PORT", "8100"))
+        let port = get("MAI_RUST_PORT", &get("MAI_PORT", "8000"))
             .parse()
             .map_err(|_| "invalid MAI port")?;
         Ok(Self {
@@ -690,6 +690,19 @@ mod tests {
         assert_eq!(loaded.users[0].user_id, "owner");
         assert_eq!(loaded.users[0].user_pw, "change-me");
         assert_eq!(loaded.port, 8000);
+        std::fs::remove_file(d.path().join(".env")).unwrap();
+        let defaults = Loaded::load(
+            d.path(),
+            [
+                ("MAI_RUST_MODEL".into(), "fixture-model".into()),
+                (
+                    "OWNER_USERS".into(),
+                    r#"[{"user_id":"o","user_pw":"test-only","db_id":"stable"}]"#.into(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(defaults.port, 8000);
     }
     #[tokio::test]
     async fn managed_native_router_uses_real_config_and_closes_owned_process() {

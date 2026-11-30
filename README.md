@@ -25,7 +25,7 @@ Git Bash / Linux:
 ./mai.sh start
 ```
 
-`start`는 웹 서버와 현재 OS의 원격 워커를 빌드하고, native llama.cpp 라우터·공유 게이트웨이·기억 DB를 준비합니다. 기존 파일을 초기화하지 않습니다. 기본 UI 포트는 기존 `MAI_PORT` 설정을 따릅니다(`python/settings.yaml`: 8000). 첫 빌드에는 의존성 다운로드와 컴파일 시간이 필요합니다.
+`start`는 웹 서버와 현재 OS의 원격 워커를 빌드하고, native llama.cpp 라우터·공유 게이트웨이·기억 DB를 준비합니다. 기존 파일을 초기화하지 않습니다. UI 포트는 기존 `MAI_PORT` 설정을 따르며, 미설정 시 기존 서버와 같은 8000입니다. 첫 빌드에는 의존성 다운로드와 컴파일 시간이 필요합니다.
 
 기본 모델/바이너리 파일이 없으면 명확한 오류로 중단합니다. 자동 다운로드는 구현하지 않았습니다. `MAI_RUST_LLAMA_SERVER`로 실행파일의 절대경로를 지정할 수 있습니다. 이미 관리 중인 외부 llama.cpp를 쓸 때는 `./mai.sh start --external-llama` 또는 `.\mai.ps1 start -ExternalLlama`를 사용하고 [연결 설정](rust/docs/gguf-connection.md)을 따릅니다.
 
