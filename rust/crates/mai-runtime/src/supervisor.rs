@@ -2,10 +2,15 @@
 //! Cross-process callers require the existing shared llama.cpp gateway.
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use sysinfo::System;
 use tokio::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, OwnedMutexGuard},
     time::{sleep, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -47,6 +52,9 @@ pub struct Policy {
     pub unload_timeout: Duration,
     pub load_timeout: Duration,
     pub poll: Duration,
+    pub memory_guard_enabled: bool,
+    pub telemetry_path: Option<PathBuf>,
+    pub sample_interval: Duration,
 }
 impl Policy {
     pub fn new(host: impl Into<String>) -> Self {
@@ -58,15 +66,33 @@ impl Policy {
             unload_timeout: Duration::from_secs(30),
             load_timeout: Duration::from_secs(180),
             poll: Duration::from_millis(250),
+            memory_guard_enabled: true,
+            telemetry_path: None,
+            sample_interval: Duration::from_secs(2),
         }
     }
 }
+#[derive(Clone)]
 pub struct ModelSupervisor {
     client: Client,
     host: String,
     policy: Policy,
     ram: Arc<dyn RamProbe>,
-    gate: Mutex<()>,
+    gate: Arc<Mutex<()>>,
+    telemetry_lock: Arc<std::sync::Mutex<()>>,
+}
+/// Owns monitoring and the model lock through response EOF or cancellation.
+#[derive(Debug)]
+pub struct ModelLease {
+    _monitor: Option<InferenceMonitor>,
+    _guard: OwnedMutexGuard<()>,
+}
+#[derive(Debug)]
+struct InferenceMonitor(tokio::task::JoinHandle<()>);
+impl Drop for InferenceMonitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 impl ModelSupervisor {
     pub fn new(policy: Policy, ram: Arc<dyn RamProbe>) -> Result<Self, String> {
@@ -79,6 +105,7 @@ impl ModelSupervisor {
             || policy.poll.is_zero()
             || policy.unload_timeout.is_zero()
             || policy.load_timeout.is_zero()
+            || policy.sample_interval.is_zero()
         {
             return Err("invalid router policy".into());
         }
@@ -91,14 +118,63 @@ impl ModelSupervisor {
             host: policy.host.trim_end_matches('/').into(),
             policy,
             ram,
-            gate: Mutex::new(()),
+            gate: Arc::new(Mutex::new(())),
+            telemetry_lock: Arc::new(std::sync::Mutex::new(())),
         })
     }
     pub fn check_ram(&self) -> Result<(), String> {
-        let free = self
-            .ram
-            .available_bytes()
-            .ok_or("RAM measurement unavailable")?;
+        self.check_ram_at("before_request")
+    }
+    /// Diagnostic failures are visible on stderr but never reject inference.
+    pub fn record_safety(&self, event: &str, details: Value) {
+        if !self.policy.memory_guard_enabled {
+            return;
+        }
+        let Some(path) = &self.policy.telemetry_path else {
+            return;
+        };
+        let write = || -> Result<(), String> {
+            let _lock = self.telemetry_lock.lock().map_err(|e| e.to_string())?;
+            let mut row = details.as_object().cloned().unwrap_or_default();
+            row.insert("event".into(), json!(event));
+            row.insert(
+                "time_unix".into(),
+                json!(SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_secs_f64()),
+            );
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut line = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
+            line.push(b'\n');
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(&line)
+                .and_then(|_| file.sync_data())
+                .map_err(|e| e.to_string())
+        };
+        if let Err(error) = write() {
+            eprintln!("memory safety telemetry failed: {error}");
+        }
+    }
+    fn check_ram_at(&self, phase: &str) -> Result<(), String> {
+        if !self.policy.memory_guard_enabled {
+            return Ok(());
+        }
+        let Some(free) = self.ram.available_bytes() else {
+            self.record_safety("ram_measurement_unavailable", json!({"phase":phase}));
+            return Err("RAM measurement unavailable".into());
+        };
+        self.record_safety(
+            "ram_check",
+            json!({"phase":phase,"available_mib":free / MIB,
+            "minimum_mib":self.policy.min_ram_mib}),
+        );
         let min = self
             .policy
             .min_ram_mib
@@ -256,6 +332,9 @@ impl ModelSupervisor {
         }
     }
     pub fn validate_vram(&self, model: &Value) -> Result<(), String> {
+        if !self.policy.memory_guard_enabled {
+            return Ok(());
+        }
         let mem = model.get("memory").ok_or("GPU memory estimate missing")?;
         if mem.get("status").and_then(Value::as_str) != Some("measured") {
             return Err("GPU memory estimate not measured".into());
@@ -275,13 +354,32 @@ impl ModelSupervisor {
                     .and_then(Value::as_u64)
                     .ok_or_else(|| format!("GPU field missing/invalid: {key}"))
             };
-            let needed = n("model")?
-                .checked_add(n("context")?)
-                .and_then(|x| x.checked_add(n("compute").ok()?))
+            let (free, weights, context, compute) =
+                (n("free")?, n("model")?, n("context")?, n("compute")?);
+            let allocation = weights
+                .checked_add(context)
+                .and_then(|x| x.checked_add(compute))
                 .and_then(|x| x.checked_add(1024 * MIB))
-                .and_then(|x| x.checked_add(self.policy.min_vram_mib.checked_mul(MIB)?))
                 .ok_or("GPU estimate overflow")?;
-            if n("free")? < needed {
+            let needed = allocation
+                .checked_add(
+                    self.policy
+                        .min_vram_mib
+                        .checked_mul(MIB)
+                        .ok_or("GPU threshold overflow")?,
+                )
+                .ok_or("GPU estimate overflow")?;
+            // Router discovery metadata is a snapshot, never live GPU telemetry.
+            let projected =
+                (i128::from(free) - i128::from(allocation)).div_euclid(i128::from(MIB)) as i64;
+            self.record_safety(
+                "gpu_model_preflight",
+                json!({"model":model["id"],"device":d["name"],
+                "measurement_source":"router_snapshot","free_mib":free/MIB,"model_mib":weights/MIB,
+                "context_mib":context/MIB,"compute_mib":compute/MIB,"projected_free_mib":projected,
+                "minimum_mib":self.policy.min_vram_mib}),
+            );
+            if free < needed {
                 return Err("GPU free memory safety margin exceeded".into());
             }
         }
@@ -291,7 +389,7 @@ impl ModelSupervisor {
         Ok(())
     }
     async fn ensure(&self, model: &str, cancel: &CancellationToken) -> Result<(), String> {
-        self.check_ram()?;
+        self.check_ram_at("preload")?;
         if self.policy.mode == BackendMode::Direct {
             let list = tokio::select! {
                 biased;
@@ -303,7 +401,7 @@ impl ModelSupervisor {
                     "direct llama.cpp is serving a different model; requested {model}"
                 ));
             }
-            self.check_ram()?;
+            self.check_ram_at("before_inference")?;
             return Ok(());
         }
         let before = self.catalog().await?;
@@ -343,53 +441,80 @@ impl ModelSupervisor {
             .find(|v| v.get("id").and_then(Value::as_str) == Some(model))
             .ok_or("target model missing")?;
         if current.pointer("/status/value").and_then(Value::as_str) != Some("loaded") {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let list = self.catalog().await?;
-                let info = list
-                    .iter()
-                    .find(|v| v.get("id").and_then(Value::as_str) == Some(model))
-                    .ok_or("model memory metadata missing")?;
-                match info.pointer("/memory/status").and_then(Value::as_str) {
-                    Some("measured") => {
-                        self.validate_vram(info)?;
-                        break;
+            if self.policy.memory_guard_enabled {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let list = self.catalog().await?;
+                    let info = list
+                        .iter()
+                        .find(|v| v.get("id").and_then(Value::as_str) == Some(model))
+                        .ok_or("model memory metadata missing")?;
+                    match info.pointer("/memory/status").and_then(Value::as_str) {
+                        Some("measured") => {
+                            self.validate_vram(info)?;
+                            break;
+                        }
+                        Some("failed") => return Err("GPU measurement failed".into()),
+                        _ if Instant::now() >= deadline => {
+                            return Err("GPU measurement timed out".into())
+                        }
+                        _ => {}
                     }
-                    Some("failed") => return Err("GPU measurement failed".into()),
-                    _ if Instant::now() >= deadline => {
-                        return Err("GPU measurement timed out".into())
+                    tokio::select! {
+                        _=cancel.cancelled()=>return Err("transition cancelled".into()),
+                        _=sleep(self.policy.poll)=>{}
                     }
-                    _ => {}
-                }
-                tokio::select! {
-                    _=cancel.cancelled()=>return Err("transition cancelled".into()),
-                    _=sleep(self.policy.poll)=>{}
                 }
             }
             self.post("/models/load", model).await?;
             self.wait_status(model, "loaded", self.policy.load_timeout, cancel, true)
                 .await?;
         }
-        self.check_ram()?;
+        self.check_ram_at("before_inference")?;
         Ok(())
     }
     /// Keep guard alive during the entire chat/tool loop.
-    pub async fn acquire<'a>(
-        &'a self,
+    pub async fn acquire(
+        &self,
         model: &str,
         cancel: &CancellationToken,
-    ) -> Result<MutexGuard<'a, ()>, String> {
+    ) -> Result<ModelLease, String> {
         if model.trim().is_empty() {
             return Err("missing model ID".into());
         }
         let guard = tokio::select! {
             _=cancel.cancelled()=>return Err("transition cancelled".into()),
-            guard=self.gate.lock()=>guard
+            guard=self.gate.clone().lock_owned()=>guard
         };
-        self.ensure(model, cancel).await?;
+        if let Err(error) = self.ensure(model, cancel).await {
+            self.record_safety(
+                "model_request_rejected",
+                json!({"model":model,"reason":error}),
+            );
+            return Err(error);
+        }
         if cancel.is_cancelled() {
             return Err("transition cancelled".into());
         }
-        Ok(guard)
+        let monitor = if self.policy.memory_guard_enabled && self.policy.telemetry_path.is_some() {
+            let supervisor = self.clone();
+            Some(InferenceMonitor(tokio::spawn(async move {
+                loop {
+                    sleep(supervisor.policy.sample_interval).await;
+                    supervisor.record_safety(
+                        "inference_ram_sample",
+                        json!({
+                        "available_mib":supervisor.ram.available_bytes().map(|v| v / MIB),
+                        "minimum_mib":supervisor.policy.min_ram_mib}),
+                    );
+                }
+            })))
+        } else {
+            None
+        };
+        Ok(ModelLease {
+            _monitor: monitor,
+            _guard: guard,
+        })
     }
 }

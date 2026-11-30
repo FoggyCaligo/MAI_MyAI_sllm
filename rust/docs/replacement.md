@@ -36,6 +36,7 @@
 1. OpenAI/Anthropic/OpenRouter cloud provider. 현재 Rust 서버는 `LLM_BACKEND=llamacpp`를 명시적으로 요구합니다.
 2. 전체 벤치마크의 native 실행·채점과 성능/메모리 측정 어댑터.
 3. whisper.cpp/Silero VAD 서버·자산 자동 설치. 현재 로컬 음성 HTTP 어댑터는 준비된 별도 서버에 연결합니다.
+4. [Python 툴·원격 워커 대조](tool-worker-audit.md)의 브라우저 인터페이스, client 시세 조회, 인코딩·검색·터미널 계약 차이. 구현 파일이 있다는 것만으로 전체 툴 동등화를 완료했다고 보지 않습니다.
 
 ## 사용자 실기 검증
 

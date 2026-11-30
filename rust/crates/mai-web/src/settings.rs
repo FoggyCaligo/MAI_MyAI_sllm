@@ -47,6 +47,14 @@ impl Loaded {
         }
         users.extend(trials);
         validate_users(&users)?;
+        let resource_guard = match get("LLAMACPP_MEMORY_GUARD_ENABLED", "true")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "true" => true,
+            "false" => false,
+            _ => return Err("LLAMACPP_MEMORY_GUARD_ENABLED must be true or false".into()),
+        };
         let model = if let Some(model) = values.get("MAI_RUST_MODEL") {
             model.clone()
         } else {
@@ -94,6 +102,11 @@ impl Loaded {
             }
         }
         let config = Config {
+            resource_guard,
+            resource_telemetry: Some(path(
+                "MAI_RUST_SAFETY_LOG_PATH",
+                "MAI_MEMORY/gpu_ram_safety.jsonl",
+            )),
             manager: mai_web::lifecycle::client::Client::from_settings(&values)?,
             inline_tool_chars: get("MAX_INLINE_TOOL_RESULT_CHARS", "8000")
                 .parse()
@@ -461,6 +474,8 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
         .unwrap_or("1024")
         .parse()
         .map_err(|_| "invalid VRAM safety threshold")?;
+    policy.memory_guard_enabled = loaded.config.resource_guard;
+    policy.telemetry_path = loaded.config.resource_telemetry.clone();
     let supervisor = Arc::new(ModelSupervisor::new(policy, Arc::new(PhysicalRam))?);
     supervisor.check_ram()?;
     let logs = state_dir
@@ -604,6 +619,43 @@ pub fn initialize_memory(loaded: &Loaded) -> Result<(PathBuf, PathBuf), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_guard_setting_and_safety_log_use_existing_configuration_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "LLAMACPP_MEMORY_GUARD_ENABLED: false\n",
+        )
+        .unwrap();
+        let env = vec![
+            (
+                "OWNER_USERS".into(),
+                r#"[{"user_id":"owner","user_pw":"test","db_id":"stable"}]"#.into(),
+            ),
+            ("MAI_RUST_MODEL".into(), "configured-model".into()),
+        ];
+        let loaded = Loaded::load(dir.path(), env.clone()).unwrap();
+        assert!(!loaded.config.resource_guard);
+        assert_eq!(
+            loaded.config.resource_telemetry.as_deref(),
+            Some(dir.path().join("MAI_MEMORY/gpu_ram_safety.jsonl").as_path())
+        );
+        let mut enabled = env.clone();
+        enabled.push(("LLAMACPP_MEMORY_GUARD_ENABLED".into(), "true".into()));
+        enabled.push((
+            "MAI_RUST_SAFETY_LOG_PATH".into(),
+            "diagnostics/safety.jsonl".into(),
+        ));
+        let loaded = Loaded::load(dir.path(), enabled).unwrap();
+        assert!(loaded.config.resource_guard);
+        assert_eq!(
+            loaded.config.resource_telemetry.unwrap(),
+            dir.path().join("diagnostics/safety.jsonl")
+        );
+        let mut invalid = env;
+        invalid.push(("LLAMACPP_MEMORY_GUARD_ENABLED".into(), "maybe".into()));
+        assert!(Loaded::load(dir.path(), invalid).is_err());
+    }
     #[test]
     fn precedence_and_literal_credentials_without_shell_evaluation() {
         let d = tempfile::tempdir().unwrap();

@@ -506,6 +506,259 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mai_runtime::workspace_route::RemoteTransport;
+    use mai_web::remote_hub::RemoteHub;
+
+    // Loopback HTTP tests the real relay/worker JSON protocol and filesystem,
+    // not production TLS, installation, or a connection between two PCs.
+    async fn relay_poll(
+        axum::extract::State(hub): axum::extract::State<Arc<RemoteHub>>,
+        axum::extract::Path(id): axum::extract::Path<String>,
+        headers: axum::http::HeaderMap,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let secret = headers
+            .get("X-MAI-Agent-Secret")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        match hub.poll(&id, secret).await {
+            Ok(v) => (axum::http::StatusCode::OK, axum::Json(v)),
+            Err(e) => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"detail":e})),
+            ),
+        }
+    }
+    async fn relay_result(
+        axum::extract::State(hub): axum::extract::State<Arc<RemoteHub>>,
+        axum::extract::Path(id): axum::extract::Path<String>,
+        headers: axum::http::HeaderMap,
+        axum::Json(payload): axum::Json<Value>,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let secret = headers
+            .get("X-MAI-Agent-Secret")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        match hub.resolve(&id, secret, payload).await {
+            Ok(()) => (axum::http::StatusCode::OK, axum::Json(json!({"ok":true}))),
+            Err(e) => (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(json!({"detail":e})),
+            ),
+        }
+    }
+    async fn wire_call(
+        hub: Arc<RemoteHub>,
+        id: &str,
+        url: &str,
+        secret: &str,
+        worker: Arc<Worker>,
+        ledger: Arc<RequestLedger>,
+        request: (&str, Value),
+    ) -> Result<Value, String> {
+        let (operation, args) = request;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let polling = tokio::spawn({
+            let client = client.clone();
+            let url = url.to_string();
+            let secret = secret.to_string();
+            let worker = worker.clone();
+            async move { poll_with_idle_reconnect(&client, &url, &secret, &worker, false).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hub.connected("owner", id).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let pending = tokio::spawn({
+            let hub = hub.clone();
+            let id = id.to_string();
+            let operation = operation.to_string();
+            async move { hub.request("owner", &id, &operation, args).await }
+        });
+        let item = polling.await.unwrap()?["request"].clone();
+        deliver_result(client, url.into(), secret.into(), worker, ledger, item).await?;
+        tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_http_relay_runs_worker_file_code_document_terminal_and_cleanup() {
+        use axum::{routing::post, Router};
+        let hub = RemoteHub::new();
+        let session = hub.create("owner").await.unwrap();
+        let id = session["session_id"].as_str().unwrap();
+        let secret = session["secret"].as_str().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/remote/agent/{id}",
+            listener.local_addr().unwrap()
+        );
+        let router = Router::new()
+            .route("/remote/agent/{id}/poll", post(relay_poll))
+            .route("/remote/agent/{id}/result", post(relay_result))
+            .with_state(hub.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Arc::new(Worker::new(dir.path().to_path_buf()).unwrap());
+        let ledger = Arc::new(RequestLedger::open(&worker).unwrap());
+        let run_id = "0123456789abcdef0123456789abcdef";
+        let call = |name: &str, args: Value| {
+            wire_call(
+                hub.clone(),
+                id,
+                &url,
+                secret,
+                worker.clone(),
+                ledger.clone(),
+                (
+                    "native.invoke",
+                    json!({"run_id":run_id,"name":name,"arguments":args}),
+                ),
+            )
+        };
+        let file = call(
+            "file_write",
+            json!({"path":"notes/temp.txt","content":"임시 기억","lifecycle":"temporary"}),
+        )
+        .await
+        .unwrap();
+        let temporary = PathBuf::from(file["value"]["path"].as_str().unwrap());
+        assert!(temporary.exists());
+        call(
+            "file_write",
+            json!({"path":"script.py","content":"def before():\n    return 1\n"}),
+        )
+        .await
+        .unwrap();
+        call(
+            "code_edit",
+            json!({"path":"script.py","old_text":"before","new_text":"after"}),
+        )
+        .await
+        .unwrap();
+        let symbols = call(
+            "code_symbols",
+            json!({"path":"script.py","parser":"python"}),
+        )
+        .await
+        .unwrap();
+        assert!(symbols.to_string().contains("after"));
+        call(
+            "file_write",
+            json!({"path":"table.csv","content":"name,value\nold,1\n"}),
+        )
+        .await
+        .unwrap();
+        call("document_edit", json!({"path":"table.csv","action":{"operation":"csv_set_cell","row":2,"column":1,"value":"변경"}})).await.unwrap();
+        let document = call("document_read", json!({"path":"table.csv"}))
+            .await
+            .unwrap();
+        assert!(document.to_string().contains("변경"));
+        call(
+            "terminal_run",
+            json!({"command":"export MAI_WIRE_STATE=kept"}),
+        )
+        .await
+        .unwrap();
+        let terminal = call(
+            "terminal_run",
+            json!({"command":"printf '%s' \"$MAI_WIRE_STATE\""}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(terminal["value"]["stdout"], "kept");
+        // Unsupported tools must remain explicit failures over the wire.
+        assert!(call("market_data", json!({"query":"삼성전자"}))
+            .await
+            .unwrap_err()
+            .contains("unsupported remote tool"));
+        let cleaned = wire_call(
+            hub.clone(),
+            id,
+            &url,
+            secret,
+            worker.clone(),
+            ledger.clone(),
+            ("native.cleanup", json!({"run_id":run_id})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleaned["value"]["cleaned"], true);
+        assert!(!temporary.exists());
+        assert!(dir.path().join("script.py").is_file());
+        assert!(worker.get_run(run_id).unwrap().is_none());
+        let busy_id = "abcdef0123456789abcdef0123456789";
+        let active = tokio::spawn({
+            let hub = hub.clone();
+            let id = id.to_string();
+            let url = url.clone();
+            let secret = secret.to_string();
+            let worker = worker.clone();
+            let ledger = ledger.clone();
+            async move {
+                wire_call(hub, &id, &url, &secret, worker, ledger,
+                ("native.invoke", json!({"run_id":busy_id,"name":"terminal_run","arguments":{"command":"sleep 10"}}))).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.get_run(busy_id).unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let stopped = wire_call(
+            hub.clone(),
+            id,
+            &url,
+            secret,
+            worker.clone(),
+            ledger.clone(),
+            ("native.cancel", json!({"run_id":busy_id})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped["value"]["cancelled"], true);
+        assert!(tokio::time::timeout(Duration::from_secs(3), active)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        wire_call(
+            hub.clone(),
+            id,
+            &url,
+            secret,
+            worker.clone(),
+            ledger,
+            ("native.cleanup", json!({"run_id":busy_id})),
+        )
+        .await
+        .unwrap();
+        let unauthorized = Client::new()
+            .post(format!("{url}/poll"))
+            .header("X-MAI-Agent-Secret", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert!(hub
+            .request("another-owner", id, "native.invoke", json!({}))
+            .await
+            .is_err());
+        hub.revoke_owner("owner", id).await.unwrap();
+        assert!(!hub.connected("owner", id).await.unwrap());
+        server.abort();
+    }
     #[test]
     fn valid_worker_scratch_identifiers_only() {
         assert!(valid_run_id("0123456789abcdef0123456789abcdef"));
