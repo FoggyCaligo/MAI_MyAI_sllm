@@ -545,6 +545,9 @@ fn rewrite_zip(
         }
         writer.finish().map_err(|e| e.to_string())?;
     }
+    // Windows requires the original archive handle to be released before the
+    // atomic replacement. Never delete the original as a rename workaround.
+    drop(z);
     temporary.persist(destination).map_err(|e| e.to_string())?;
     Ok(())
 }
