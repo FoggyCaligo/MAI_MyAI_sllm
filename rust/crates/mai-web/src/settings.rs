@@ -1,4 +1,4 @@
-//! Deterministic configuration loading; env > root .env > python .env > YAML.
+//! Deterministic configuration loading; env > rust/.env > python/.env > YAML.
 //! Configuration is read as data. No shell evaluation or credential logging.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -623,13 +623,15 @@ mod tests {
     fn precedence_and_literal_credentials_without_shell_evaluation() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("python")).unwrap();
+        std::fs::create_dir(d.path().join("rust")).unwrap();
         std::fs::write(
             d.path().join("python/settings.yaml"),
             "MAI_PORT: 8000\nVOICE_STT_PROVIDER: web_speech\n",
         )
         .unwrap();
         std::fs::write(d.path().join("python/.env"),"MAI_RUST_MODEL=old\nOWNER_USERS='[{\"user_id\":\"u\",\"user_pw\":\"$(touch bad)\",\"db_id\":\"stable\"}]'\n").unwrap();
-        std::fs::write(d.path().join(".env"), "MAI_RUST_MODEL=root\n").unwrap();
+        std::fs::write(d.path().join("rust/.env"), "MAI_RUST_MODEL=rust\n").unwrap();
+        std::fs::write(d.path().join(".env"), "MAI_PORT=9999\n").unwrap();
         let s = Loaded::load(d.path(), [("MAI_RUST_MODEL".into(), "environment".into())]).unwrap();
         assert_eq!(s.config.model, "environment");
         assert_eq!(s.port, 8000);
@@ -645,16 +647,22 @@ mod tests {
     #[test]
     fn invalid_credentials_do_not_appear_in_errors() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(".env"), "OWNER_USERS=top-secret-invalid\n").unwrap();
+        std::fs::create_dir(d.path().join("rust")).unwrap();
+        std::fs::write(
+            d.path().join("rust/.env"),
+            "OWNER_USERS=top-secret-invalid\n",
+        )
+        .unwrap();
         let error = Loaded::load(d.path(), []).err().unwrap();
         assert!(!error.contains("top-secret"));
     }
     #[test]
     fn shipped_env_example_can_be_loaded_without_altering_json_credentials() {
         let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("rust")).unwrap();
         std::fs::write(
-            d.path().join(".env"),
-            include_str!("../../../../.env.example"),
+            d.path().join("rust/.env"),
+            include_str!("../../../.env.example"),
         )
         .unwrap();
         let loaded = Loaded::load(
@@ -665,7 +673,7 @@ mod tests {
         assert_eq!(loaded.users[0].user_id, "owner");
         assert_eq!(loaded.users[0].user_pw, "change-me");
         assert_eq!(loaded.port, 8000);
-        std::fs::remove_file(d.path().join(".env")).unwrap();
+        std::fs::remove_file(d.path().join("rust/.env")).unwrap();
         let defaults = Loaded::load(
             d.path(),
             [

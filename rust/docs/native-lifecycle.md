@@ -2,7 +2,7 @@
 
 ## 실행과 제어
 
-루트 `mai.sh` 또는 `mai.ps1`의 명령입니다. `start`를 실행한 터미널은 관리자 루프를 유지합니다. 제어 명령은 별도 터미널에서도 실행할 수 있습니다.
+`rust/mai.sh` 또는 `rust/mai.ps1`의 명령입니다. `start`를 실행한 터미널은 관리자 루프를 유지합니다. 제어 명령은 별도 터미널에서도 실행할 수 있습니다.
 
 | 명령 | 동작 |
 | --- | --- |
@@ -39,7 +39,7 @@ Windows에서는 실행 중인 `.exe`를 덮어쓰지 않도록 관리자 이미
 
 ## 자산 설치 보존 규칙
 
-설정은 서버와 동일한 YAML→`python/.env`→루트 `.env`→프로세스 환경 순서로 읽습니다. 기존 `MAI_RUST_LLAMA_SERVER` 경로는 유지하며 portable 갱신으로 교체하지 않습니다. 기본 설치 위치는 설정 기준 폴더의 `portable/portable-runtimes/llamacpp`, 모델 위치는 `LLAMACPP_GGUF_DIRECTORY`입니다. 기존 Python 설치기의 고정 모델 URL·해시를 사용하며 계정/모델 선택 설정과 사용자 DB를 수정하지 않습니다.
+설정은 서버와 동일한 YAML→`python/.env`→`rust/.env`→프로세스 환경 순서로 읽습니다. 기존 `MAI_RUST_LLAMA_SERVER` 경로는 유지하며 portable 갱신으로 교체하지 않습니다. 기본 설치 위치는 설정 기준 폴더의 `portable/portable-runtimes/llamacpp`, 모델 위치는 `LLAMACPP_GGUF_DIRECTORY`입니다. 기존 Python 설치기의 고정 모델 URL·해시를 사용하며 계정/모델 선택 설정과 사용자 DB를 수정하지 않습니다.
 
 모든 다운로드는 HTTPS·기대 SHA-256 확인 후 반영합니다. 기존 파일의 해시가 다르면 보존하고 실패합니다. 경로 이탈·중복 파일·특수 파일·순환 링크·중복 서버를 포함한 압축은 설치하지 않습니다. 내부 라이브러리 링크는 파일로 구체화하여 Windows symlink 권한 없이 사용합니다. 갱신 시 설치된 build 번호를 확인하여 다운그레이드를 거부하고, 기존 manifest의 Python/uv 항목도 유지합니다. manifest 반영에 실패하면 이전 런타임으로 되돌립니다.
 

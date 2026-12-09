@@ -38,7 +38,8 @@ fn root() -> tempfile::TempDir {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    std::fs::write(d.path().join(".env"),format!("OWNER_USERS='[{{\"user_id\":\"fixture\",\"user_pw\":\"test-only\",\"db_id\":\"stable\"}}]'\nTRIAL_USERS=[]\nMAI_RUST_MODEL=fixture\nLLAMACPP_HOST=http://127.0.0.1:9\nMAI_RUST_LLAMA_MODE=direct\nMAI_RUST_PORT={port}\nREMOTE_HOSTING_PROVIDER=none\nVOICE_STT_PROVIDER=web_speech\nMAI_RUST_ENABLE_TERMINAL=0\n")).unwrap();
+    std::fs::create_dir(d.path().join("rust")).unwrap();
+    std::fs::write(d.path().join("rust/.env"),format!("OWNER_USERS='[{{\"user_id\":\"fixture\",\"user_pw\":\"test-only\",\"db_id\":\"stable\"}}]'\nTRIAL_USERS=[]\nMAI_RUST_MODEL=fixture\nLLAMACPP_HOST=http://127.0.0.1:9\nMAI_RUST_LLAMA_MODE=direct\nMAI_RUST_PORT={port}\nREMOTE_HOSTING_PROVIDER=none\nVOICE_STT_PROVIDER=web_speech\nMAI_RUST_ENABLE_TERMINAL=0\n")).unwrap();
     d
 }
 fn stage() -> Stage {
