@@ -1,0 +1,59 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+/mai/mai_uploads/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+# Private runtime databases and SQLite sidecars must never be published.
+**/chat.sqlite3*
+**/memory.sqlite3*
+**/log.sqlite3*
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+data/*.db
+# Quality dataset intentionally remains in Git.
+!data/sentence_breaker.sqlite3
+/MAI_MEMORY/
+# Remote worker task-scoped temporary workspace (never commit scratch output).
+/tmp/
+# Keep legacy private data untracked if relocation is blocked by a collision.
+/mai/mcp_tools/mcp_memorizer/MAI_MEMORY/
+MAI_MyAI_sllm/*
+
+# 로컬 화자 특징 데이터
+data/voice_profiles/
+
+# 별도 준비한 Portable 실행 환경과 대형 모델
+portable/portable-runtimes/
+portable/portable-models/
+
+# Portable 원본 다운로드와 로컬 배포 고정 목록
+portable/portable-downloads/
+portable/portable-sources.json
+
+# Linux용 배포 고정 목록
+portable/portable-sources-linux.json
+
+# 로컬 Windows 원격 에이전트 패키징 결과
+build/
+dist/
+*.spec
+
+# Local MCP runtime configuration and discovered catalogs (private)
+/mcp_servers.json
+/mcp_catalog.json
+
+# Editable MCP config and generated catalog, colocated with MCP manager
+/mai/mcp_tools/mcp_servers.json
+/mai/mcp_tools/mcp_catalog.json
+/mai/mcp_tools/*.tmp
+
+# Generated Windows MAI distribution / C# intermediate build
+/MAI_light_instant_runner/.launcher-build/
+/MAI_light_instant_runner/launcher/bin/
+/MAI_light_instant_runner/launcher/obj/
+/MAI_light_instant_runner/MAI/*
+!/MAI_light_instant_runner/MAI/.gitkeep

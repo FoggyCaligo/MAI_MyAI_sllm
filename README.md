@@ -1,66 +1,50 @@
-# MAI — My AI : 로컬 SLLM용 범용 AI 에이전트
+# MAI — Rust 전환
 
-MAI는 로컬 llama.cpp 추론 서버에 연결해 대화, 도구 실행, 장기기억 및 답변 검증을 수행하는 개인 AI 에이전트다. 현재 런타임은 **llama.cpp 전용**이며 Ollama 어댑터·서버·SDK·모델 매니페스트를 사용하지 않는다. 모델 파일은 GGUF로 관리한다.
+기존 Web UI를 사용하는 로컬 개인 AI입니다. Rust 서버·기억·파일/문서 도구·원격 워커를 연결했으며, 기존 Python 코드는 `python/`에 보존합니다. **전체 기능이 동등하게 전환된 상태는 아닙니다.** 구현·검증 범위와 남은 항목은 [대체 진행 상태](rust/docs/replacement.md), 전체 차이와 회귀 위험은 [2026-12-09 전수 조사](rust/docs/python-rust-parity-audit-2026-12-09.md)에 기록합니다.
 
-<img width="842" height="893" alt="image" src="https://github.com/user-attachments/assets/c0b312a6-4f28-463e-9246-71b42538944e" />
+## 실행
 
+Rust stable과 Git이 필요합니다. Git Bash 또는 PowerShell에서 실행합니다. GGUF와 native `llama-server`는 기존 설치를 사용하거나 아래 명시적 설치 명령으로 준비합니다. Python 서버를 먼저 종료하여 같은 포트와 DB를 동시에 사용하지 않도록 합니다. 기존 DB는 전환 전에 백업합니다.
 
-## 실행 및 설치
+기존 `python/.env`를 자동으로 읽습니다. `rust/.env`가 있으면 같은 키를 덮어쓰므로 기존 계정 설정을 예제 값으로 교체하지 않습니다. 신규 설치는 `rust/.env.example`을 `rust/.env`로 복사한 뒤 계정과 모델·바이너리 경로를 지정합니다. 상대경로는 선택한 `settings.yaml`의 폴더가 기준이며, 현재 저장소 기본값은 `python/`입니다.
 
-저장소 루트에서 Git Bash(Windows) 또는 Bash(Ubuntu 24.04 x86-64)를 사용한다.
+Windows PowerShell:
 
-```bash
-./mai.sh setup
-./mai.sh check
-./mai.sh start
+```powershell
+git fetch origin
+git switch dev
+git pull --ff-only origin dev
+.\rust\mai.ps1 check
+.\rust\mai.ps1 start
 ```
 
-Windows PowerShell에서는 `./mai.ps1 setup`, `./mai.ps1 check`, `./mai.ps1 start`, CMD에서는 `mai.cmd`를 사용할 수 있다. 저장소 안의 `mai/`는 Python 패키지 디렉터리이므로 `./mai` 실행 파일은 존재하지 않는다.
+Git Bash / Linux:
 
-`setup`은 공식 배포자 SHA-256으로 고정한 Python·uv·llama.cpp 런타임을 준비하고 `pyproject.toml`의 본체·개발 의존성을 설치한다. 첫 설치 시 Owner 로그인 정보를 요청해 `.env`를 만들며 기존 파일은 덮어쓰지 않는다. 지속 DB의 기본 경로는 `./MAI_MEMORY/`이며, 폴더나 DB가 없으면 최초 실행 시 자동 생성된다. 기존 `.env`에서 DB 경로를 변경했다면 설정값을 확인한다. Linux 실행 파일과 Python 환경은 Linux 호스트 캐시에 설치된다. **GGUF 모델 파일과 일치하는 projector는 사용자가 별도로 확보해야 한다.**
+```bash
+./rust/mai.sh check
+./rust/mai.sh start
+```
 
-`check`는 필수 파일과 GGUF 카탈로그를 확인하지만 GPU 추론 성공을 보장하지 않는다. `start`는 llama.cpp의 단일 상주 모델 라우터를 실행한 뒤 MAI 웹 서버를 시작한다. 기본 웹 주소는 `http://127.0.0.1:8000`이다.
+`start`는 독립 Rust 관리자·웹 서버·현재 OS의 원격 워커를 빌드하고, native llama.cpp 라우터·공유 게이트웨이·기억 DB를 준비합니다. 기존 파일을 초기화하지 않습니다. UI 포트는 기존 `MAI_PORT` 설정을 따르며, 미설정 시 기존 서버와 같은 8000입니다. 첫 빌드에는 의존성 다운로드와 컴파일 시간이 필요합니다.
 
-## 기억·대화 데이터 백업
+기본 모델/바이너리 파일이 없으면 명확한 오류로 중단합니다. 설치는 `./rust/mai.sh install --model ornith` 또는 `.\rust\mai.ps1 install -Model ornith`로 별도 실행합니다. 기존 Python 설치기의 Ornith Q8/Gemma Q4 GGUF·mmproj 해시를 사용하며 기본 모델 설정을 바꾸지 않습니다. Windows/Linux x86_64 공식 Vulkan 자산의 발행자 SHA-256을 확인합니다. `MAI_RUST_LLAMA_SERVER`로 실행파일의 절대경로를 지정할 수 있습니다. 이미 관리 중인 외부 llama.cpp를 쓸 때는 `./rust/mai.sh start --external-llama` 또는 `.\rust\mai.ps1 start -ExternalLlama`를 사용하고 [연결 설정](rust/docs/gguf-connection.md)을 따릅니다.
 
-에이전트의 장기기억과 대화 기록은 기본적으로 저장소 루트의 `MAI_MEMORY/` 폴더에 **SQLite (`.sqlite3`) 파일**로 보관된다. 기억을 백업하거나 다른 컴퓨터로 옮기려면 **MAI를 완전히 종료한 뒤 `MAI_MEMORY/` 폴더 전체를 복사**하면 된다. `memory.sqlite3`는 장기기억, `chat.sqlite3`는 대화 기록, `log.sqlite3`는 실행 로그를 저장한다. `sentence_breaker.sqlite3`는 문장 분리용 데이터다.
+`check`는 설정과 UI 파일을 읽는 검사입니다. 실제 모델 추론·GPU·마이크·외부 접속의 성공을 보장하지 않습니다. 종료는 실행한 터미널에서 Ctrl+C 또는 별도 터미널의 `./rust/mai.sh stop` / `.\rust\mai.ps1 stop`입니다. `restart`는 현재 소스를 다시 빌드하고, `update`는 충돌 없는 `origin/dev`의 fast-forward만 적용한 뒤 재시작합니다. 상태·설치·업데이트와 실패 복구는 [native 수명주기](rust/docs/native-lifecycle.md)를 참조합니다.
 
-실행 중에는 SQLite의 `-wal`·`-shm` 파일이 존재할 수 있으므로 안전한 파일 백업을 위해 종료 후 복사하는 것을 권장한다. 환경변수로 DB 경로를 변경했다면 `MAI_MEMORY/` 대신 해당 경로의 파일도 백업해야 한다. **개인 기억·대화 DB는 공개 Git 저장소에 커밋하지 않는다.**
+## 선택 설정
 
-## 핵심 구성
+- 외부 접속: `REMOTE_HOSTING_PROVIDER=none|tailscale|cloudflare`. 기존 기본값은 `tailscale`입니다. 해당 공식 CLI와 기존 로그인/터널 설정이 필요합니다. Cloudflare 토큰은 `.env`의 `CLOUDFLARE_TUNNEL_TOKEN`에 둡니다. Tailscale의 다른 서비스 경로는 덮어쓰지 않습니다.
+- 음성: 기본 `VOICE_STT_PROVIDER=web_speech`와 기존 브라우저 TTS를 사용합니다. 로컬 전사는 `VOICE_STT_PROVIDER=local`, `MAI_RUST_WHISPER_URL=http://127.0.0.1:포트/inference`와 별도 whisper.cpp/Silero VAD 서버가 필요합니다.
+- Aside: 설치 후 `MAI_RUST_ENABLE_ASIDE=1`, 필요한 경우 `MAI_RUST_ASIDE_COMMAND`를 지정합니다.
+- 원격 워커: 현재 OS의 `mai-worker`를 서버 옆에서 자동으로 찾습니다. 다른 OS의 워커는 해당 OS에서 빌드한 뒤 `MAI_RUST_REMOTE_WINDOWS_BINARY` 또는 `MAI_RUST_REMOTE_LINUX_BINARY`로 지정합니다. 설치 UI는 native 바이너리를 내려줍니다.
+- 기억: 관리 실행은 답변 후 저장을 기본 활성화합니다. `MAI_RUST_MEMORY_WRITE=0`으로 읽기 전용을 지정할 수 있습니다. 외부 llama.cpp 수동 연결은 저장 설정을 명시합니다. 선택적 자동 회상은 `MAI_RUST_MEMORY_AUTO_RECALL=1`입니다.
 
-| 구성 | 위치·역할 |
-|---|---|
-| 메인·Verifier·기억 추론 | `mai/llm/llamacpp.py`, `llamacpp_router.py`; 선택한 GGUF 공통 사용 |
-| 에이전트 실행·도구 호출 | `mai/agent/` |
-| 사실·수치 검증 | `mai/agent/verification.py` |
-| 기억과 검색 | `mai/memory/`, SQLite와 FTS5 |
-| 로컬·원격 Native 도구 | `mai/tools/`, `mai/remote/`; Owner는 `at_remote_pc=true` 지정 |
-| 공개 웹 서버 | `mai/app/`; Tailscale Funnel/Cloudflare는 선택형 별도 기능 |
-| Portable 준비·검증 | `mai.sh`, `mai.ps1`, `portable/` |
+## 개발 검증
 
-일반 파일·코드·문서·웹·시장 정보·계산·터미널·브라우저 작업 및 지원 모델의 직접 이미지 입력을 사용할 수 있다. 원격 도구는 인증된 Windows/Linux 워커에서 실행하며 세션이 없으면 로컬로 대체하지 않는다.
+```bash
+./rust/mai.sh test
+cargo fmt --all --manifest-path rust/Cargo.toml -- --check
+cargo clippy --workspace --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
+```
 
-## 문서
-
-- [설치·설정·테스트](setup.md)
-- [음성 입력: Web Speech·로컬 Whisper STT](docs/voice-stt.md)
-- [Portable 구조·백업](portable/README.md)
-- [실행 구조](docs/architecture.md)
-- [답변 검증](docs/verifier.md)
-- [장기기억](docs/memory.md)
-- [별도 MAI_MEMORY Git 저장소·이전](docs/memory-repository.md)
-- [GAIA Benchmark 실행·평가](benchmark/GAIA%20Benchmark/docs/README.md)
-- [타임아웃 정책](docs/host-tool-timeouts.md)
-- [도구 원문·페이지네이션](docs/TOOL_RESULT_PAGINATION.md)
-- [GGUF 선택과 라우터](docs/llamacpp-gguf-model-selection.md)
-- [원격 PC 연결 방법 (Windows / Linux)](docs/remote-tool-connection.md)
-- [원격 Native 워커 구현 계약](docs/remote-native-worker.md)
-- [운영체제·문자 인코딩](docs/platform-boundary.md)
-- [전체 문서 현행화 점검 기록](docs/documentation-status.md)
-
-## 권한과 라이선스
-
-파일 변경과 터미널 명령은 실제 컴퓨터에 반영된다. Owner 접근 자격 증명과 원격 세션 키, 개인 DB·모델 파일은 공개 저장소에 올리지 않는다. 과거 `data/`에 이미 Git 추적된 SQLite 파일은 별도 정리 대상이며 `.gitignore`만으로 Git 기록에서 삭제되지는 않는다.
-
-최초 개발자: 신재용. `Copyright (C) 2026 신재용`. 저작권자가 라이선스할 권한을 가진 코드는 **AGPL-3.0-only**를 따른다. [LICENSE](LICENSE), [NOTICE](NOTICE) 참조.
+라이선스: [AGPL-3.0-only](LICENSE). 원저작자 표기는 [NOTICE](NOTICE)를 따릅니다.

@@ -1,0 +1,65 @@
+name: Rust Core CI
+on:
+  push:
+    branches: [rewrite/rust-core-20261114, rewrite/rust-replacement-20261130, dev]
+    paths:
+      - 'rust/**'
+      - 'rust/mai.sh'
+      - 'rust/mai.ps1'
+      - 'rust/.env.example'
+      - '.github/workflows/rust-core-ci.yml'
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'rust/**'
+      - 'rust/mai.sh'
+      - 'rust/mai.ps1'
+      - 'rust/.env.example'
+      - '.github/workflows/rust-core-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Bash launcher syntax
+        shell: bash
+        run: |
+          bash -n rust/mai.sh
+          bash -n rust/crates/mai-web/bootstrap/remote-agent-linux.sh
+      - name: PowerShell launcher syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($path in @('rust/mai.ps1','rust/crates/mai-web/bootstrap/remote-agent.ps1')) {
+            $tokens=$null; $parseErrors=$null
+            [Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
+      - name: Format check
+        working-directory: rust
+        run: cargo fmt --all -- --check
+      - name: Test
+        working-directory: rust
+        run: cargo test --workspace --locked
+      - name: Existing voice UI contracts
+        shell: bash
+        run: |
+          node python/tests/test_voice_input_ui.cjs
+          node python/tests/test_voice_web_speech_ui.cjs
+          node python/tests/test_voice_continuous_listening_ui.cjs
+          node python/tests/test_voice_web_speech_startup_fallback.cjs
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

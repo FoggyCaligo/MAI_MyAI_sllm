@@ -1,0 +1,16 @@
+# GAIA gated 자료·문항·정답·첨부파일 및 평가 출력은 원격 공개 금지
+GAIA Benchmark/adapter/data/
+GAIA Benchmark/adapter/.venv/
+GAIA Benchmark/result/*
+!GAIA Benchmark/result/.gitkeep
+GAIA Benchmark/adapter/__pycache__/
+agents/
+
+# LongMemEval 원문, 정답, 평가 결과와 로그는 Git에서 제외
+LongMemEval Benchmark/data/
+LongMemEval Benchmark/result/
+LongMemEval Benchmark/adapter/__pycache__/
+
+# Agent Comparison temporary workspaces, local outputs and fixtures
+Agent Comparison/result/
+Agent Comparison/adapter/__pycache__/
