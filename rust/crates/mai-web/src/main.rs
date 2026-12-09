@@ -1226,7 +1226,7 @@ async fn run_job(request: RunJob) {
             }
             if app.is_owner(&user) {
                 if let Some(client) = &app.config.manager {
-                    mai_web::lifecycle::client::register(
+                    mai_web::lifecycle::client::register_restart_tool(
                         &mut tools,
                         client.clone(),
                         id.clone(),
