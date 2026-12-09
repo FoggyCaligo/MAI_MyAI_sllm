@@ -429,6 +429,7 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
     let fallback = tool.invoke.clone();
     // One failed browser attempt per MAI request; never replay an interrupted REPL.
     let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fallback_failure = Arc::new(Mutex::new(None::<String>));
     tool.schema.description = "Search public web results. Uses the configured Aside browser first and native DuckDuckGo as fallback. Returns observed titles and URLs; never invents results.".into();
     tool.timeout = Duration::from_secs(180);
     tool.invoke = Arc::new(move |args| {
@@ -436,6 +437,7 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
         let cancel = cancel.clone();
         let fallback = fallback.clone();
         let unavailable = unavailable.clone();
+        let fallback_failure = fallback_failure.clone();
         Box::pin(async move {
             use std::sync::atomic::Ordering;
             let query = args["query"].as_str().ok_or("query required")?;
@@ -450,12 +452,20 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
                 unavailable.store(true, Ordering::Release);
             }
             if cancel.is_cancelled() { return Err("web search cancelled".into()); }
+            let mut failed = fallback_failure.lock().await;
+            if let Some(error) = failed.as_ref() {
+                return Err(format!("All web search backends unavailable for this request: {error}. Do not repeat searches."));
+            }
             match fallback(args).await {
                 Ok(mut result) => {
                     result["fallback_from"] = json!("aside");
                     Ok(result)
                 }
-                Err(error) => Err(format!("All web search backends failed: Aside: {aside_error}; DuckDuckGo: {error}. Do not repeat unchanged searches.")),
+                Err(error) => {
+                    let message = format!("Aside: {aside_error}; DuckDuckGo: {error}");
+                    *failed = Some(message.clone());
+                    Err(format!("All web search backends failed: {message}. Do not repeat searches."))
+                },
             }
         })
     });
@@ -486,6 +496,21 @@ pub fn register_aside_browser(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_search_normalizes_and_deduplicates_observed_links() {
+        let rows = json!([
+            {"title":"First","url":"https://example.com/a"},
+            {"title":"Duplicate","url":"https://example.com/a"},
+            {"title":"Invalid","url":"file:///tmp/test"},
+            {"title":"Second","url":"https://example.org/"}
+        ]);
+        let result = normalize_search("test", 2, vec![rows]).unwrap();
+        assert_eq!(result["provider"], "aside_google");
+        assert_eq!(result["results"].as_array().unwrap().len(), 2);
+        assert_eq!(result["results"][1]["rank"], 2);
+        assert!(normalize_search("test", 2, vec![json!({"error":"challenge"})]).is_err());
+    }
 
     fn fixture(mode: &str) -> (tempfile::TempDir, Arc<AsideBrowser>) {
         let dir = tempfile::tempdir().unwrap();
