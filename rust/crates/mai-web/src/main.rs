@@ -1265,6 +1265,7 @@ async fn run_job(request: RunJob) {
     };
     job.updated = now();
     let mut pending_memory = None;
+    let mut pending_history_message = None;
     if cancel.is_cancelled() {
         job.status = "cancelled".into();
         job.error = Some(match cleanup_error {
@@ -1311,10 +1312,8 @@ async fn run_job(request: RunJob) {
             "tools":job.tools,"verification_rejections":[]
         }));
         if app.store.is_none() {
-            data.history
-                .entry((user, session))
-                .or_default()
-                .push(json!({"role":"assistant","content":result.answer,"created_at":now()}));
+            pending_history_message =
+                Some(json!({"role":"assistant","content":result.answer,"created_at":now()}));
         }
     } else {
         job.status = "failed".into();
@@ -1323,6 +1322,30 @@ async fn run_job(request: RunJob) {
                 .err()
                 .unwrap_or_else(|| "runtime finished without result".into()),
         );
+    }
+    if job.status == "failed" {
+        if let Some(error) = job.error.clone() {
+            let metadata = json!({
+                "kind":"error","model":selected,"model_rounds":job.round.unwrap_or(0),
+                "tools":job.tools
+            });
+            if let Some(store) = &app.store {
+                if let Err(e) = store.append(
+                    &memory_user,
+                    &session,
+                    "assistant",
+                    &error,
+                    Some(&metadata),
+                    now(),
+                ) {
+                    job.error = Some(format!("{error}; chat error persistence: {e}"));
+                }
+            } else {
+                pending_history_message = Some(json!({
+                    "role":"assistant","content":error,"created_at":now(),"metadata":metadata
+                }));
+            }
+        }
     }
     if let Some(job) = data.jobs.get_mut(&id) {
         if let Err(e) = app.persist_job(&id, job) {
@@ -1335,6 +1358,12 @@ async fn run_job(request: RunJob) {
                 );
             }
         }
+    }
+    if let Some(message) = pending_history_message {
+        data.history
+            .entry((user.clone(), session.clone()))
+            .or_default()
+            .push(message);
     }
     drop(data);
     if let Some(turn) = pending_memory {

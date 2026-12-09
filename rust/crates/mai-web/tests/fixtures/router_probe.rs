@@ -31,6 +31,8 @@ fn main() {
         .find(|s| s.starts_with("[gguf-"))
         .unwrap()
         .trim_matches(['[', ']']);
+    let fit_enabled = ini.lines().any(|line| line == "fit = on");
+    let memory_margin = value("--models-memory-margin");
     let port = value("--port");
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
     for stream in listener.incoming() {
@@ -38,8 +40,8 @@ fn main() {
         let mut buf = [0; 16384];
         let _ = stream.read(&mut buf);
         let body = format!(
-            "{{\"pid\":{},\"data\":[{{\"id\":\"{id}\",\"status\":{{\"value\":\"loaded\"}}}}]}}",
-            std::process::id()
+            "{{\"pid\":{},\"fit_enabled\":{fit_enabled},\"memory_margin\":{memory_margin},\"data\":[{{\"id\":\"{id}\",\"status\":{{\"value\":\"loaded\"}}}}]}}",
+            std::process::id(),
         );
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
     }
