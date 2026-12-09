@@ -13,6 +13,7 @@ pub mod native_memory;
 pub mod native_memory_write;
 pub mod native_tools;
 pub mod prompts;
+pub mod reasoning_monitor;
 mod sentence_breaker;
 pub mod stream_completion;
 pub mod supervisor;
@@ -31,7 +32,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -63,6 +64,12 @@ pub struct Call {
 pub enum ModelStep {
     Final(String),
     Calls(Vec<Call>),
+    Interrupted(ModelInterruption),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelInterruption {
+    RepeatedReasoning(reasoning_monitor::Diagnostic),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -78,6 +85,12 @@ pub trait Model: Send {
         history: &'a [Message],
         available: &'a [ToolSchema],
     ) -> BoxFuture<'a, Result<ModelStep, String>>;
+
+    /// Replace the latest internal recovery notice without replaying an
+    /// incomplete assistant response. Stateless test models need no mutation.
+    fn recover(&mut self, _instruction: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct Tool {
@@ -90,6 +103,7 @@ pub struct Tool {
 pub struct Registry {
     tools: BTreeMap<String, Tool>,
     terminal: BTreeSet<String>,
+    invocation_required: BTreeSet<String>,
 }
 
 impl Registry {
@@ -113,7 +127,16 @@ impl Registry {
     /// Move an existing tool definition for routing without re-declaring its schema.
     pub fn take(&mut self, name: &str) -> Option<Tool> {
         self.terminal.remove(name);
+        self.invocation_required.remove(name);
         self.tools.remove(name)
+    }
+
+    pub fn require_invocation(&mut self, name: &str) -> Result<(), String> {
+        if !self.tools.contains_key(name) {
+            return Err("required invocation needs a registered tool".into());
+        }
+        self.invocation_required.insert(name.into());
+        Ok(())
     }
 
     pub fn mark_terminal(&mut self, name: &str) -> Result<(), String> {
@@ -121,6 +144,7 @@ impl Registry {
             return Err("terminal effect requires a registered tool".into());
         }
         self.terminal.insert(name.into());
+        self.invocation_required.insert(name.into());
         Ok(())
     }
 
@@ -137,11 +161,21 @@ pub enum Event {
         number: usize,
         callable: Vec<String>,
     },
+    ModelCompleted {
+        number: usize,
+        elapsed_ms: u64,
+        outcome: String,
+    },
     Tool {
         name: String,
         arguments: Value,
         ok: bool,
         result: Value,
+    },
+    Recovery {
+        number: usize,
+        recovery: String,
+        details: Value,
     },
     Final {
         answer: String,
@@ -253,7 +287,9 @@ impl<M: Model> Engine<M> {
         });
         let mut audit_messages = messages.clone();
         let mut enabled = BTreeSet::new();
+        let mut invoked = BTreeSet::new();
         let mut rounds = 0;
+        let mut activation_completion_retries = 0usize;
         let mut terminal_called = false;
         let mut last_failure: Option<(String, String)> = None;
         let mut failure_streak = 0usize;
@@ -288,6 +324,7 @@ impl<M: Model> Engine<M> {
             )
             .await;
 
+            let model_started = Instant::now();
             let step = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(RunError::Cancelled),
@@ -301,8 +338,38 @@ impl<M: Model> Engine<M> {
             };
             let step = match step {
                 Ok(step) => step,
-                Err(e) => return self.finish_error(e, events).await,
+                Err(error) => {
+                    emit(
+                        events,
+                        Event::ModelCompleted {
+                            number: rounds,
+                            elapsed_ms: model_started.elapsed().as_millis() as u64,
+                            outcome: match &error {
+                                RunError::ModelTimeout => "timeout",
+                                RunError::Cancelled => "cancelled",
+                                _ => "error",
+                            }
+                            .into(),
+                        },
+                    )
+                    .await;
+                    return self.finish_error(error, events).await;
+                }
             };
+            emit(
+                events,
+                Event::ModelCompleted {
+                    number: rounds,
+                    elapsed_ms: model_started.elapsed().as_millis() as u64,
+                    outcome: match &step {
+                        ModelStep::Final(_) => "final",
+                        ModelStep::Calls(_) => "tool_calls",
+                        ModelStep::Interrupted(_) => "interrupted",
+                    }
+                    .into(),
+                },
+            )
+            .await;
             if cancellation.is_cancelled() {
                 return self.finish_error(RunError::Cancelled, events).await;
             }
@@ -312,6 +379,42 @@ impl<M: Model> Engine<M> {
                         return self
                             .finish_error(RunError::InvalidModelResponse, events)
                             .await;
+                    }
+                    let pending: Vec<_> = enabled
+                        .intersection(&self.registry.invocation_required)
+                        .filter(|name| !invoked.contains(*name))
+                        .cloned()
+                        .collect();
+                    if !pending.is_empty() {
+                        if activation_completion_retries >= 1 {
+                            return self
+                                .finish_error(
+                                    RunError::Guard(format!(
+                                        "activated required tools were never invoked: {}",
+                                        pending.join(", ")
+                                    )),
+                                    events,
+                                )
+                                .await;
+                        }
+                        activation_completion_retries += 1;
+                        let recovery = self.model.recover(&format!(
+                            "Your latest final answer was rejected because these activated side-effecting tools were never invoked: {}. tool_manual only exposes schemas and does not perform an operation. Call the actual tool now. If it fails, report the observed failure; never claim success without its receipt.",
+                            pending.join(", ")
+                        ));
+                        if let Err(error) = recovery {
+                            return self.finish_error(RunError::Model(error), events).await;
+                        }
+                        emit(
+                            events,
+                            Event::Recovery {
+                                number: rounds,
+                                recovery: "required_tool_not_invoked".into(),
+                                details: json!({"pending_tools":pending}),
+                            },
+                        )
+                        .await;
+                        continue;
                     }
                     messages.push(Message {
                         role: Role::Assistant,
@@ -333,6 +436,24 @@ impl<M: Model> Engine<M> {
                         rounds,
                         messages: audit_messages,
                     });
+                }
+                ModelStep::Interrupted(ModelInterruption::RepeatedReasoning(diagnostic)) => {
+                    if let Err(error) = self.model.recover(
+                        "[REASONING_LOOP_DETECTED] The previous model request was interrupted after deterministic character-pattern repetition with no answer or executable tool call. Its incomplete reasoning and tool fragments were discarded. Preserve completed tool results, do not treat the interrupted draft as evidence, and continue without repeating the same reasoning path. Use the existing evidence to answer, call a needed tool, or state the limitation.",
+                    ) {
+                        return self.finish_error(RunError::Model(error), events).await;
+                    }
+                    emit(
+                        events,
+                        Event::Recovery {
+                            number: rounds,
+                            recovery: "reasoning_loop_interrupted".into(),
+                            details: serde_json::to_value(diagnostic)
+                                .expect("serializable reasoning diagnostic"),
+                        },
+                    )
+                    .await;
+                    continue;
                 }
                 ModelStep::Calls(calls) => {
                     if calls.is_empty() {
@@ -364,6 +485,10 @@ impl<M: Model> Engine<M> {
                         } else if !callable_this_round.contains(&name) {
                             Err(format!("tool not activated: {name}"))
                         } else if let Some(tool) = self.registry.tools.get(&name) {
+                            invoked.insert(name.clone());
+                            if self.registry.invocation_required.contains(&name) {
+                                activation_completion_retries = 0;
+                            }
                             match validate_arguments(&tool.schema.parameters, &call.arguments) {
                                 Err(e) => Err(e),
                                 Ok(()) => {

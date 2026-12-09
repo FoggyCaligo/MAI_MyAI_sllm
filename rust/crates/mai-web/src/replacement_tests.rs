@@ -15,6 +15,7 @@ fn config(dir: &std::path::Path) -> Config {
         ui_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../python/mai/app/static"),
         workspace_root: None,
         enable_terminal: false,
+        reasoning_monitor: true,
         memory_db: None,
         segment_db: None,
         memory_write: false,
