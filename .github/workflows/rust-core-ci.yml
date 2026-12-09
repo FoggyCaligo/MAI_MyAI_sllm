@@ -4,17 +4,17 @@ on:
     branches: [rewrite/rust-core-20261114, rewrite/rust-replacement-20261130, dev]
     paths:
       - 'rust/**'
-      - 'mai.sh'
-      - 'mai.ps1'
-      - '.env.example'
+      - 'rust/mai.sh'
+      - 'rust/mai.ps1'
+      - 'rust/.env.example'
       - '.github/workflows/rust-core-ci.yml'
   pull_request:
     branches: [dev]
     paths:
       - 'rust/**'
-      - 'mai.sh'
-      - 'mai.ps1'
-      - '.env.example'
+      - 'rust/mai.sh'
+      - 'rust/mai.ps1'
+      - 'rust/.env.example'
       - '.github/workflows/rust-core-ci.yml'
   workflow_dispatch:
 
@@ -36,13 +36,13 @@ jobs:
       - name: Bash launcher syntax
         shell: bash
         run: |
-          bash -n mai.sh
+          bash -n rust/mai.sh
           bash -n rust/crates/mai-web/bootstrap/remote-agent-linux.sh
       - name: PowerShell launcher syntax
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          foreach ($path in @('mai.ps1','rust/crates/mai-web/bootstrap/remote-agent.ps1')) {
+          foreach ($path in @('rust/mai.ps1','rust/crates/mai-web/bootstrap/remote-agent.ps1')) {
             $tokens=$null; $parseErrors=$null
             [Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $path),[ref]$tokens,[ref]$parseErrors) | Out-Null
             if ($parseErrors.Count) { throw ($parseErrors | Out-String) }

@@ -44,7 +44,7 @@ impl RawSettings {
                 values.insert(k.to_string(), value);
             }
         }
-        for path in [root.join("python/.env"), root.join(".env")] {
+        for path in [root.join("python/.env"), root.join("rust/.env")] {
             if path.is_file() {
                 let source = std::fs::read_to_string(&path)
                     .map_err(|_| "cannot read UTF-8 .env (values omitted)")?;

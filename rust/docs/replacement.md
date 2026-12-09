@@ -2,11 +2,11 @@
 
 ## 이번 구현
 
-`dev`의 GGUF 직접 연결 버전에서 이어서 구현했습니다. 기존 Web UI와 Python 코드는 수정하지 않았습니다. 아래 “검증”은 합성 계정·임시 DB·통제된 HTTP 응답을 포함한 자동 검증이며, 사용자 PC 전환 완료를 의미하지 않습니다.
+`dev`의 GGUF 직접 연결 버전에서 이어서 구현했습니다. 기존 Web UI와 Python 코드는 수정하지 않았습니다. 아래 “검증”은 합성 계정·임시 DB·통제된 HTTP 응답을 포함한 자동 검증이며, 사용자 PC 전환 완료를 의미하지 않습니다. 2026-12-09 기준 전체 차이와 회귀 위험은 [Python → Rust 전환 전수 조사](python-rust-parity-audit-2026-12-09.md)를 함께 확인합니다.
 
 | 영역 | 구현 | 검증과 제한 |
 | --- | --- | --- |
-| 시작·설정 | 루트 Bash/PowerShell 실행, YAML와 기존 `.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사. 다른 포트라도 동일 데이터 디렉터리의 중복 서버 실행은 OS lease로 차단 |
+| 시작·설정 | `rust/` Bash/PowerShell 실행, YAML와 `python/.env`·`rust/.env`, 프로세스 환경 우선 적용 | Python dotenv 기준17개 입력과 대조해 JSON·따옴표·bare `$`·환경변수 치환 보존. 비밀값을 셸에서 실행하거나 오류에 출력하지 않음. `check`는 설정/UI 읽기 검사. 다른 포트라도 동일 데이터 디렉터리의 중복 서버 실행은 OS lease로 차단 |
 | 모델 | native llama.cpp 프로세스, 기존 GGUF 별칭, 모델 목록, 단일 상주 보호, 8080 게이트웨이→8081 upstream 기본 구성 | 실제 값은 `LLAMACPP_HOST` 기준. 동작 중인 외부 프로세스는 인수/종료하지 않음. 이번 자동 실행 시험은 합성 HTTP 프로세스이며 실제 추론 시험이 아님. Linux 프로세스 그룹·Windows Job Object 소유권. Router가 먼저 죽어도 MAI 종료 시 모델 손자까지 정리하는 실제 native 프로세스 시험 |
 | 실행 관리·설치 | 독립 Rust 관리자, owner `restart`, `dev` fast-forward, 바이너리 재빌드·교체, llama.cpp/GGUF·mmproj 설치 | 새 PID/instance의 `/health`까지 확인한 뒤 재시작 완료 기록. 임시 파일/응답 저장 실패 시 인계 차단. 다운로드 SHA-256 검증, 기존 런타임 백업. [동작·명령](native-lifecycle.md) |
 | 대화·계정 | Python 채팅 SQLite, 계정 `db_id`, 제한된 이전 대화, 작업 상태·선택 모델, owner/trial, 10시간 인증 유휴 만료 | 재시작 후 대화/작업 유지, 인증 재요구, 브라우저별 10회 실패·1시간 차단 유지. 진행 중 작업은 실패로 복원하며 재실행하지 않음. 대화/완료 저장 실패 시 기억 후처리 시작 차단 |

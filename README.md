@@ -1,12 +1,12 @@
 # MAI — Rust 전환
 
-기존 Web UI를 사용하는 로컬 개인 AI입니다. Rust 서버·기억·파일/문서 도구·원격 워커를 연결했으며, 기존 Python 코드는 `python/`에 보존합니다. **전체 전환 판정은 아직 완료되지 않았습니다.** 구현·검증 범위와 남은 항목은 [대체 진행 상태](rust/docs/replacement.md)에 기록합니다.
+기존 Web UI를 사용하는 로컬 개인 AI입니다. Rust 서버·기억·파일/문서 도구·원격 워커를 연결했으며, 기존 Python 코드는 `python/`에 보존합니다. **전체 기능이 동등하게 전환된 상태는 아닙니다.** 구현·검증 범위와 남은 항목은 [대체 진행 상태](rust/docs/replacement.md), 전체 차이와 회귀 위험은 [2026-12-09 전수 조사](rust/docs/python-rust-parity-audit-2026-12-09.md)에 기록합니다.
 
 ## 실행
 
 Rust stable과 Git이 필요합니다. Git Bash 또는 PowerShell에서 실행합니다. GGUF와 native `llama-server`는 기존 설치를 사용하거나 아래 명시적 설치 명령으로 준비합니다. Python 서버를 먼저 종료하여 같은 포트와 DB를 동시에 사용하지 않도록 합니다. 기존 DB는 전환 전에 백업합니다.
 
-기존 `python/.env`를 자동으로 읽습니다. 루트 `.env`가 있으면 같은 키를 덮어쓰므로 기존 계정 설정을 예제 값으로 교체하지 않습니다. 신규 설치는 `.env.example`을 `.env`로 복사한 뒤 계정과 모델·바이너리 경로를 지정합니다. 상대경로는 선택한 `settings.yaml`의 폴더가 기준이며, 현재 저장소 기본값은 `python/`입니다.
+기존 `python/.env`를 자동으로 읽습니다. `rust/.env`가 있으면 같은 키를 덮어쓰므로 기존 계정 설정을 예제 값으로 교체하지 않습니다. 신규 설치는 `rust/.env.example`을 `rust/.env`로 복사한 뒤 계정과 모델·바이너리 경로를 지정합니다. 상대경로는 선택한 `settings.yaml`의 폴더가 기준이며, 현재 저장소 기본값은 `python/`입니다.
 
 Windows PowerShell:
 
@@ -14,22 +14,22 @@ Windows PowerShell:
 git fetch origin
 git switch dev
 git pull --ff-only origin dev
-.\mai.ps1 check
-.\mai.ps1 start
+.\rust\mai.ps1 check
+.\rust\mai.ps1 start
 ```
 
 Git Bash / Linux:
 
 ```bash
-./mai.sh check
-./mai.sh start
+./rust/mai.sh check
+./rust/mai.sh start
 ```
 
 `start`는 독립 Rust 관리자·웹 서버·현재 OS의 원격 워커를 빌드하고, native llama.cpp 라우터·공유 게이트웨이·기억 DB를 준비합니다. 기존 파일을 초기화하지 않습니다. UI 포트는 기존 `MAI_PORT` 설정을 따르며, 미설정 시 기존 서버와 같은 8000입니다. 첫 빌드에는 의존성 다운로드와 컴파일 시간이 필요합니다.
 
-기본 모델/바이너리 파일이 없으면 명확한 오류로 중단합니다. 설치는 `./mai.sh install --model ornith` 또는 `.\mai.ps1 install -Model ornith`로 별도 실행합니다. 기존 Python 설치기의 Ornith Q8/Gemma Q4 GGUF·mmproj 해시를 사용하며 기본 모델 설정을 바꾸지 않습니다. Windows/Linux x86_64 공식 Vulkan 자산의 발행자 SHA-256을 확인합니다. `MAI_RUST_LLAMA_SERVER`로 실행파일의 절대경로를 지정할 수 있습니다. 이미 관리 중인 외부 llama.cpp를 쓸 때는 `./mai.sh start --external-llama` 또는 `.\mai.ps1 start -ExternalLlama`를 사용하고 [연결 설정](rust/docs/gguf-connection.md)을 따릅니다.
+기본 모델/바이너리 파일이 없으면 명확한 오류로 중단합니다. 설치는 `./rust/mai.sh install --model ornith` 또는 `.\rust\mai.ps1 install -Model ornith`로 별도 실행합니다. 기존 Python 설치기의 Ornith Q8/Gemma Q4 GGUF·mmproj 해시를 사용하며 기본 모델 설정을 바꾸지 않습니다. Windows/Linux x86_64 공식 Vulkan 자산의 발행자 SHA-256을 확인합니다. `MAI_RUST_LLAMA_SERVER`로 실행파일의 절대경로를 지정할 수 있습니다. 이미 관리 중인 외부 llama.cpp를 쓸 때는 `./rust/mai.sh start --external-llama` 또는 `.\rust\mai.ps1 start -ExternalLlama`를 사용하고 [연결 설정](rust/docs/gguf-connection.md)을 따릅니다.
 
-`check`는 설정과 UI 파일을 읽는 검사입니다. 실제 모델 추론·GPU·마이크·외부 접속의 성공을 보장하지 않습니다. 종료는 실행한 터미널에서 Ctrl+C 또는 별도 터미널의 `./mai.sh stop` / `.\mai.ps1 stop`입니다. `restart`는 현재 소스를 다시 빌드하고, `update`는 충돌 없는 `origin/dev`의 fast-forward만 적용한 뒤 재시작합니다. 상태·설치·업데이트와 실패 복구는 [native 수명주기](rust/docs/native-lifecycle.md)를 참조합니다.
+`check`는 설정과 UI 파일을 읽는 검사입니다. 실제 모델 추론·GPU·마이크·외부 접속의 성공을 보장하지 않습니다. 종료는 실행한 터미널에서 Ctrl+C 또는 별도 터미널의 `./rust/mai.sh stop` / `.\rust\mai.ps1 stop`입니다. `restart`는 현재 소스를 다시 빌드하고, `update`는 충돌 없는 `origin/dev`의 fast-forward만 적용한 뒤 재시작합니다. 상태·설치·업데이트와 실패 복구는 [native 수명주기](rust/docs/native-lifecycle.md)를 참조합니다.
 
 ## 선택 설정
 
@@ -42,7 +42,7 @@ Git Bash / Linux:
 ## 개발 검증
 
 ```bash
-./mai.sh test
+./rust/mai.sh test
 cargo fmt --all --manifest-path rust/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --locked --manifest-path rust/Cargo.toml -- -D warnings
 ```
