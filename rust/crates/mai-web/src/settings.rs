@@ -123,6 +123,7 @@ impl Loaded {
                     .map_err(|_| "invalid VRAM floor")?,
             ),
             model,
+            model_labels: HashMap::new(),
             llama_url: get("LLAMACPP_HOST", "http://127.0.0.1:8080"),
             llama_mode: BackendMode::from_setting(
                 values.get("MAI_RUST_LLAMA_MODE").map(String::as_str),
@@ -281,7 +282,7 @@ impl ManagedLlama {
         let _ = self.child.wait().await;
     }
 }
-pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
+pub async fn start_llama(loaded: &mut Loaded) -> Result<ManagedLlama, String> {
     use fs2::FileExt;
     if !matches!(loaded.config.llama_mode, BackendMode::Router) {
         return Err("managed launcher requires router mode".into());
@@ -374,6 +375,7 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
     folders.sort_by_key(|d| d.path());
     let mut ini=format!("version = 1\n[*]\nctx-size = {context}\nn-gpu-layers = {layers}\nparallel = 1\nfit = off\ncache-ram = 0\n");
     let mut registered = Vec::new();
+    let mut model_labels = HashMap::new();
     for entry in folders {
         let folder = entry.path();
         if folder
@@ -431,6 +433,12 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
             "gguf-{}",
             &format!("{:x}", Sha256::digest(text.as_bytes()))[..20]
         );
+        let label = model
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("GGUF filename is not valid UTF-8")?
+            .to_owned();
+        model_labels.insert(id.clone(), label);
         registered.push(id.clone());
         ini += &format!("[{id}]\nmodel = {text}\n");
         if let Some(p) = projectors.first() {
@@ -443,6 +451,7 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
     if !registered.contains(&loaded.config.model) {
         return Err("selected model is not present in the discovered GGUF catalog".into());
     }
+    loaded.config.model_labels = model_labels;
     let preset = tempfile::tempdir().map_err(|e| e.to_string())?;
     let ini_path = preset.path().join("models.ini");
     std::fs::write(&ini_path, ini).map_err(|e| e.to_string())?;
@@ -693,7 +702,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let root = dir.path().to_str().unwrap();
-        let loaded = Loaded::load(
+        let mut loaded = Loaded::load(
             dir.path(),
             [
                 (
@@ -714,7 +723,15 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut managed = start_llama(&loaded).await.unwrap();
+        let mut managed = start_llama(&mut loaded).await.unwrap();
+        assert_eq!(
+            loaded
+                .config
+                .model_labels
+                .get(&loaded.config.model)
+                .map(String::as_str),
+            Some("synthetic.gguf")
+        );
         let url = format!("http://127.0.0.1:{port}/v1/models");
         let response: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
         assert_eq!(response["data"][0]["id"], loaded.config.model);

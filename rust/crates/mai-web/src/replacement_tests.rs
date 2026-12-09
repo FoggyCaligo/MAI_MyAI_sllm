@@ -8,6 +8,7 @@ fn config(dir: &std::path::Path) -> Config {
     Config {
         manager: None,
         model: "test".into(),
+        model_labels: HashMap::new(),
         llama_url: "http://127.0.0.1:0".into(),
         llama_mode: BackendMode::Router,
         max_output_tokens: 1024,

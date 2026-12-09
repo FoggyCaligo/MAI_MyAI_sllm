@@ -118,6 +118,7 @@ fn validate_users(users: &[User]) -> Result<(), String> {
 struct Config {
     manager: Option<mai_web::lifecycle::client::Client>,
     model: String,
+    model_labels: HashMap<String, String>,
     llama_url: String,
     llama_mode: BackendMode,
     max_output_tokens: u32,
@@ -691,6 +692,19 @@ async fn remote_disconnect(
     }
 }
 
+fn model_label<'a>(
+    configured: &'a HashMap<String, String>,
+    entry: &'a Value,
+    id: &'a str,
+) -> &'a str {
+    configured
+        .get(id)
+        .map(String::as_str)
+        .or_else(|| entry.get("name").and_then(Value::as_str))
+        .or_else(|| entry.get("path").and_then(Value::as_str))
+        .unwrap_or(id)
+}
+
 async fn models(State(app): State<App>, headers: HeaderMap) -> Reply {
     let user = match app.auth(&headers).await {
         Ok(u) => u,
@@ -720,11 +734,7 @@ async fn models(State(app): State<App>, headers: HeaderMap) -> Reply {
             continue;
         }
         models.push(id.to_owned());
-        let label = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| entry.get("path").and_then(Value::as_str))
-            .unwrap_or(id);
+        let label = model_label(&app.config.model_labels, &entry, id);
         labels.insert(id.to_owned(), json!(label));
     }
     success(json!({
@@ -1616,7 +1626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut managed = if env::args().any(|a| a == "--manage-llama") {
         Some(
-            tokio::select! {_=shutdown.cancelled()=>return Err("startup cancelled".into()),result=settings::start_llama(&loaded)=>result?},
+            tokio::select! {_=shutdown.cancelled()=>return Err("startup cancelled".into()),result=settings::start_llama(&mut loaded)=>result?},
         )
     } else {
         None
@@ -1663,6 +1673,7 @@ mod tests {
                 Config {
                     manager: None,
                     model: "test".into(),
+                    model_labels: HashMap::new(),
                     llama_url: "http://127.0.0.1:0".into(),
                     llama_mode: BackendMode::Router,
                     max_output_tokens: 32768,
@@ -1705,10 +1716,23 @@ mod tests {
         assert!(!owner_terminal_enabled(Some("off")));
     }
     #[test]
+    fn configured_gguf_filename_is_the_model_display_label() {
+        let labels = HashMap::from([(
+            "gguf-internal".to_string(),
+            "Ornith-1.5-9B-Q8_0.gguf".to_string(),
+        )]);
+        let router_entry = json!({"id":"gguf-internal","name":"router-alias"});
+        assert_eq!(
+            model_label(&labels, &router_entry, "gguf-internal"),
+            "Ornith-1.5-9B-Q8_0.gguf"
+        );
+    }
+    #[test]
     fn owner_terminal_defaults_to_process_workspace() {
         let config = Config {
             manager: None,
             model: "test".into(),
+            model_labels: HashMap::new(),
             llama_url: "http://127.0.0.1:0".into(),
             llama_mode: BackendMode::Router,
             max_output_tokens: 32768,

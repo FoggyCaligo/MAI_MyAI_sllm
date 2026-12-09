@@ -192,16 +192,45 @@ impl ModelSupervisor {
         Ok(vec![model])
     }
     async fn post(&self, path: &str, model: &str) -> Result<(), String> {
+        // A managed gateway completes model acquisition before replying to a
+        // load request. Large GGUFs can legitimately take most of the
+        // configured transition window, so a fixed short HTTP timeout turns a
+        // successful background load into a client-visible transport error.
+        let transition_timeout = match path {
+            "/models/load" => self.policy.load_timeout,
+            "/models/unload" => self.policy.unload_timeout,
+            _ => return Err(format!("unsupported router mutation: {path}")),
+        };
+        let request_timeout = transition_timeout
+            .checked_add(Duration::from_secs(15))
+            .unwrap_or(transition_timeout);
         let r = self
             .client
             .post(format!("{}{}", self.host, path))
-            .timeout(Duration::from_secs(15))
+            .timeout(request_timeout)
             .json(&json!({"model":model}))
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{path} request failed: {e}"))?;
         if !r.status().is_success() {
-            return Err(format!("{path} HTTP {}", r.status()));
+            let status = r.status();
+            let body = r.text().await.map_err(|e| {
+                format!("{path} HTTP {status}; error response could not be read: {e}")
+            })?;
+            let detail = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| body.chars().take(800).collect());
+            return Err(if detail.is_empty() {
+                format!("{path} HTTP {status}")
+            } else {
+                format!("{path} HTTP {status}: {detail}")
+            });
         }
         let data = r.json::<Value>().await.map_err(|e| e.to_string())?;
         if data.get("success") != Some(&Value::Bool(true)) {
