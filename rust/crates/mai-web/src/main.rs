@@ -1784,6 +1784,20 @@ mod tests {
         )
     }
     #[test]
+    fn gguf_path_basename_is_used_before_router_alias() {
+        let labels = HashMap::from([(
+            "gguf-internal".to_string(),
+            "gguf-internal".to_string(),
+        )]);
+        let router_entry =
+            json!({"id":"gguf-internal","name":"gguf-d68576985925c13d130","path":"D:\\\\models\\\\gemma-4-12b-it-qat-q4_0.gguf"});
+        assert_eq!(
+            model_label(&labels, &router_entry, "gguf-internal"),
+            "gemma-4-12b-it-qat-q4_0.gguf"
+        );
+    }
+
+    #[test]
     fn owner_terminal_is_enabled_by_default_and_can_be_disabled() {
         assert!(owner_terminal_enabled(None));
         assert!(owner_terminal_enabled(Some("1")));
@@ -1808,19 +1822,6 @@ mod tests {
         assert_eq!(
             model_label(&labels, &router_entry, "gguf-internal"),
             "Ornith-1.5-9B-Q8_0.gguf"
-        );
-    }
-    #[test]
-    fn gguf_path_basename_is_used_before_router_alias() {
-        let labels = HashMap::from([(
-            "gguf-internal".to_string(),
-            "gguf-internal".to_string(),
-        )]);
-        let router_entry =
-            json!({"id":"gguf-internal","name":"gguf-d68576985925c13d130","path":"D:\\\\models\\\\gemma-4-12b-it-qat-q4_0.gguf"});
-        assert_eq!(
-            model_label(&labels, &router_entry, "gguf-internal"),
-            "gemma-4-12b-it-qat-q4_0.gguf"
         );
     }
     #[test]
