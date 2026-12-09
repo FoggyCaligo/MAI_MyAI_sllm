@@ -78,6 +78,7 @@ fn config() -> Config {
         ui_dir: PathBuf::from("."),
         workspace_root: None,
         enable_terminal: false,
+        reasoning_monitor: true,
         memory_db: None,
         segment_db: None,
         memory_write: false,

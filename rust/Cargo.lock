@@ -1441,6 +1441,8 @@ dependencies = [
  "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-general-category",
+ "unicode-normalization",
  "uuid",
  "walkdir",
  "zip",

@@ -4,9 +4,10 @@
 //! Incremental SSE is enabled by attaching a bounded progress observer.
 use crate::{
     native_memory::MemorySession,
+    reasoning_monitor::{Diagnostic, ReasoningMonitor},
     stream_completion::{Completion, SseDecoder, StreamProgress, MAX_RESPONSE_BYTES},
     working_memory::TEMPORAL_PRECEDENCE,
-    BoxFuture, Call, Message, Model, ModelStep, Role, ToolSchema,
+    BoxFuture, Call, Message, Model, ModelInterruption, ModelStep, Role, ToolSchema,
 };
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
@@ -56,6 +57,23 @@ pub struct LlamaCpp {
     tool_selection: Option<ToolSelection>,
     images: Vec<Value>,
     system_prompt: Option<String>,
+    reasoning_monitor_enabled: bool,
+    recovery_wire_index: Option<usize>,
+}
+
+enum StreamFailure {
+    Message(String),
+    RepeatedReasoning(Diagnostic),
+}
+impl From<String> for StreamFailure {
+    fn from(value: String) -> Self {
+        Self::Message(value)
+    }
+}
+impl From<&str> for StreamFailure {
+    fn from(value: &str) -> Self {
+        Self::Message(value.into())
+    }
 }
 
 impl LlamaCpp {
@@ -91,6 +109,8 @@ impl LlamaCpp {
             tool_selection: None,
             images: vec![],
             system_prompt: None,
+            reasoning_monitor_enabled: true,
+            recovery_wire_index: None,
         })
     }
 
@@ -112,6 +132,13 @@ impl LlamaCpp {
             return Err("attach streaming before inference".into());
         }
         self.progress = Some(progress);
+        Ok(self)
+    }
+    pub fn with_reasoning_monitor(mut self, enabled: bool) -> Result<Self, String> {
+        if self.consumed != 0 {
+            return Err("configure reasoning monitor before inference".into());
+        }
+        self.reasoning_monitor_enabled = enabled;
         Ok(self)
     }
     pub fn with_system_prompt(mut self, prompt: String) -> Result<Self, String> {
@@ -191,7 +218,7 @@ impl LlamaCpp {
         &self,
         body: &Value,
         round: usize,
-    ) -> Result<(Value, StreamProgress), String> {
+    ) -> Result<(Value, StreamProgress), StreamFailure> {
         let mut response = self.post(body).await?;
         let mime = response
             .headers()
@@ -221,6 +248,7 @@ impl LlamaCpp {
         let mut bytes = 0;
         let mut last_progress = None;
         let mut published_visible = false;
+        let mut monitor = ReasoningMonitor::default();
         let result = async {
             while let Some(chunk) = response
                 .chunk()
@@ -233,6 +261,23 @@ impl LlamaCpp {
                 }
                 for data in decoder.push(&chunk)? {
                     let consumed = partial.consume(&data);
+                    if consumed.is_ok() && self.reasoning_monitor_enabled && !partial.done {
+                        let diagnostic = monitor.observe(
+                            partial.thinking(),
+                            partial.content_chars(),
+                            partial.tool_fragment_count(),
+                            partial.ready_tool_call_count(),
+                        )?;
+                        if diagnostic.should_interrupt() {
+                            let diagnostic = diagnostic.interrupt();
+                            partial.set_reasoning_diagnostics(diagnostic.clone());
+                            if let Some(channel) = &self.progress {
+                                channel.send_replace(partial.progress(round));
+                            }
+                            return Err(StreamFailure::RepeatedReasoning(diagnostic));
+                        }
+                        partial.set_reasoning_diagnostics(diagnostic);
+                    }
                     let force = consumed.is_err()
                         || partial.done
                         || (!published_visible && partial.has_visible_output());
@@ -252,7 +297,9 @@ impl LlamaCpp {
                     return Ok((partial.response()?, partial.progress(round)));
                 }
             }
-            Err("llama.cpp stream did not complete: missing [DONE]".into())
+            Err(StreamFailure::Message(
+                "llama.cpp stream did not complete: missing [DONE]".into(),
+            ))
         }
         .await;
         if result.is_err() {
@@ -410,8 +457,15 @@ impl LlamaCpp {
             body["tool_choice"] = selection.wire(available)?;
         }
         let (data, mut progress) = if self.progress.is_some() {
-            let (data, progress) = self.streamed(&body, self.inference_round).await?;
-            (data, Some(progress))
+            match self.streamed(&body, self.inference_round).await {
+                Ok((data, progress)) => (data, Some(progress)),
+                Err(StreamFailure::RepeatedReasoning(diagnostic)) => {
+                    return Ok(ModelStep::Interrupted(
+                        ModelInterruption::RepeatedReasoning(diagnostic),
+                    ));
+                }
+                Err(StreamFailure::Message(error)) => return Err(error),
+            }
         } else {
             (self.send(&body).await?, None)
         };
@@ -471,8 +525,6 @@ impl LlamaCpp {
             if content.trim().is_empty() {
                 return Err("llama.cpp returned empty final answer".into());
             }
-            self.wire
-                .push(json!({"role":"assistant","content":content}));
             return Ok(ModelStep::Final(content.into()));
         }
         let mut calls = Vec::with_capacity(raw_calls.len());
@@ -534,5 +586,25 @@ impl Model for LlamaCpp {
         available: &'a [ToolSchema],
     ) -> BoxFuture<'a, Result<ModelStep, String>> {
         Box::pin(self.complete(history, available))
+    }
+
+    fn recover(&mut self, instruction: &str) -> Result<(), String> {
+        if instruction.trim().is_empty() || !self.pending.is_empty() {
+            return Err(
+                "recovery requires a nonempty instruction and no pending tool calls".into(),
+            );
+        }
+        let message = json!({"role":"system","content":instruction});
+        if let Some(index) = self.recovery_wire_index {
+            let target = self
+                .wire
+                .get_mut(index)
+                .ok_or("recovery message index is invalid")?;
+            *target = message;
+        } else {
+            self.wire.push(message);
+            self.recovery_wire_index = Some(self.wire.len() - 1);
+        }
+        Ok(())
     }
 }

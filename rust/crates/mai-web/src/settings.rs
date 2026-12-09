@@ -149,6 +149,11 @@ impl Loaded {
             enable_terminal: owner_terminal_enabled(
                 values.get("MAI_RUST_ENABLE_TERMINAL").map(String::as_str),
             ),
+            reasoning_monitor: reasoning_monitor_enabled(
+                values
+                    .get("AGENT_REASONING_MONITOR_ENABLED")
+                    .map(String::as_str),
+            )?,
             memory_db: memory,
             segment_db: segments,
             memory_write: memory_write_enabled(
