@@ -373,11 +373,101 @@ impl AsideBrowser {
     }
 }
 
+// Automatic search uses only a fixed, read-only browser script; the model
+// supplies a query, never executable code or a destination URL.
+async fn browser_search(browser: &AsideBrowser, cancel: &CancellationToken, query: &str, max: usize) -> Result<Value, String> {
+    if query.trim().is_empty() || query.chars().count() > 4096 || !(1..=50).contains(&max) {
+        return Err("invalid search query/result limit".into());
+    }
+    let mut endpoint = reqwest::Url::parse("https://www.google.com/search").unwrap();
+    endpoint.query_pairs_mut().append_pair("q", query).append_pair("hl", "ko");
+    let literal = serde_json::to_string(endpoint.as_str()).map_err(|e| e.to_string())?;
+    let code = format!(r#"var maiSearchPage = await openTab({literal});
+await maiSearchPage.locator('a:has(h3)').first().waitFor({{timeout: 12000}});
+JSON.stringify(await maiSearchPage.locator('a:has(h3)').evaluateAll(links => links.slice(0, {max}).map(a => ({{title:a.querySelector('h3').innerText,url:a.href,snippet:''}}))))"#);
+    let response = browser.invoke(json!({"action":"call","name":"repl","arguments":{"title":"MAI public web search","code":code}}), cancel).await?;
+    let mut candidates = Vec::new();
+    if let Some(value) = response.get("structuredContent") {
+        candidates.push(value.clone());
+    }
+    if let Some(items) = response["content"].as_array() {
+        for item in items {
+            if let Some(raw) = item["text"].as_str() {
+                if let Ok(value) = serde_json::from_str::<Value>(raw) {
+                    candidates.push(value);
+                }
+            }
+        }
+    }
+    normalize_search(query, max, candidates)
+}
+
+fn normalize_search(query: &str, max: usize, candidates: Vec<Value>) -> Result<Value, String> {
+    for candidate in candidates {
+        let value = if let Some(raw) = candidate.as_str() {
+            serde_json::from_str::<Value>(raw).unwrap_or(Value::Null)
+        } else { candidate };
+        let Some(rows) = value.as_array().or_else(|| value["results"].as_array()) else { continue; };
+        let mut seen = BTreeSet::new();
+        let mut results = Vec::new();
+        for row in rows {
+            let (Some(title), Some(raw)) = (row["title"].as_str(), row["url"].as_str()) else { continue; };
+            let Ok(target) = reqwest::Url::parse(raw) else { continue; };
+            if !matches!(target.scheme(), "http" | "https") || !target.username().is_empty() || target.password().is_some() || target.host_str().is_none() || title.trim().is_empty() || !seen.insert(target.to_string()) { continue; }
+            results.push(json!({"rank":results.len()+1,"title":title,"url":target.as_str(),"snippet":row["snippet"].as_str().unwrap_or("")}));
+            if results.len() >= max { break; }
+        }
+        if !results.is_empty() {
+            return Ok(json!({"query":query,"provider":"aside_google","results":results,"max_results":max,"complete":false}));
+        }
+    }
+    Err("Aside returned no recognizable public search results".into())
+}
+
+fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel: CancellationToken) -> Result<(), String> {
+    let Some(mut tool) = registry.take("web_search") else { return Ok(()); };
+    let fallback = tool.invoke.clone();
+    // One failed browser attempt per MAI request; never replay an interrupted REPL.
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tool.schema.description = "Search public web results. Uses the configured Aside browser first and native DuckDuckGo as fallback. Returns observed titles and URLs; never invents results.".into();
+    tool.timeout = Duration::from_secs(180);
+    tool.invoke = Arc::new(move |args| {
+        let browser = browser.clone();
+        let cancel = cancel.clone();
+        let fallback = fallback.clone();
+        let unavailable = unavailable.clone();
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let query = args["query"].as_str().ok_or("query required")?;
+            let max = args["max_results"].as_u64().unwrap_or(10) as usize;
+            let mut aside_error = "Aside unavailable for this request".to_string();
+            if !unavailable.load(Ordering::Acquire) {
+                match tokio::time::timeout(Duration::from_secs(75), browser_search(&browser, &cancel, query, max)).await {
+                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Err(error)) => aside_error = error,
+                    Err(_) => aside_error = "Aside search timed out".into(),
+                }
+                unavailable.store(true, Ordering::Release);
+            }
+            if cancel.is_cancelled() { return Err("web search cancelled".into()); }
+            match fallback(args).await {
+                Ok(mut result) => {
+                    result["fallback_from"] = json!("aside");
+                    Ok(result)
+                }
+                Err(error) => Err(format!("All web search backends failed: Aside: {aside_error}; DuckDuckGo: {error}. Do not repeat unchanged searches.")),
+            }
+        })
+    });
+    registry.register(tool)
+}
+
 pub fn register_aside_browser(
     registry: &mut Registry,
     browser: Arc<AsideBrowser>,
     cancel: CancellationToken,
 ) -> Result<(), String> {
+    integrate_search(registry, browser.clone(), cancel.clone())?;
     registry.register(Tool {
         schema:ToolSchema {
             name:"aside_browser".into(),
