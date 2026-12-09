@@ -754,11 +754,28 @@ fn model_label<'a>(
     entry: &'a Value,
     id: &'a str,
 ) -> &'a str {
-    configured
+    let path_name = entry
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"));
+    if let Some(name) = path_name {
+        return name;
+    }
+    if let Some(label) = configured
         .get(id)
         .map(String::as_str)
-        .or_else(|| entry.get("name").and_then(Value::as_str))
-        .or_else(|| entry.get("path").and_then(Value::as_str))
+        .filter(|label| !label.to_ascii_lowercase().starts_with("gguf-"))
+    {
+        return label;
+    }
+    entry
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            !name.to_ascii_lowercase().starts_with("gguf-")
+                && name.to_ascii_lowercase().ends_with(".gguf")
+        })
         .unwrap_or(id)
 }
 
@@ -1766,6 +1783,20 @@ mod tests {
             .expect("valid test supervisor"),
         )
     }
+    #[test]
+    fn gguf_path_basename_is_used_before_router_alias() {
+        let labels = HashMap::from([(
+            "gguf-internal".to_string(),
+            "gguf-internal".to_string(),
+        )]);
+        let router_entry =
+            json!({"id":"gguf-internal","name":"gguf-d68576985925c13d130","path":"D:\\\\models\\\\gemma-4-12b-it-qat-q4_0.gguf"});
+        assert_eq!(
+            model_label(&labels, &router_entry, "gguf-internal"),
+            "gemma-4-12b-it-qat-q4_0.gguf"
+        );
+    }
+
     #[test]
     fn owner_terminal_is_enabled_by_default_and_can_be_disabled() {
         assert!(owner_terminal_enabled(None));
