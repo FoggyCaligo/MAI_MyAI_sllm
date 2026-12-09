@@ -68,6 +68,14 @@ fn owner_terminal_enabled(setting: Option<&str>) -> bool {
     !setting.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off"))
 }
 
+fn reasoning_monitor_enabled(setting: Option<&str>) -> Result<bool, String> {
+    match setting.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("1" | "true" | "on") => Ok(true),
+        Some("0" | "false" | "off") => Ok(false),
+        _ => Err("AGENT_REASONING_MONITOR_ENABLED must be 1/true/on or 0/false/off".into()),
+    }
+}
+
 fn memory_write_enabled(setting: Option<&str>) -> Result<bool, String> {
     match setting.map(str::to_ascii_lowercase).as_deref() {
         None | Some("0" | "false" | "off") => Ok(false),
@@ -125,6 +133,7 @@ struct Config {
     ui_dir: PathBuf,
     workspace_root: Option<PathBuf>,
     enable_terminal: bool,
+    reasoning_monitor: bool,
     memory_db: Option<PathBuf>,
     segment_db: Option<PathBuf>,
     memory_write: bool,
@@ -163,11 +172,18 @@ struct Job {
 impl Job {
     fn apply_event(&mut self, event: Event) {
         match event {
-            Event::Round { number, .. } => {
+            Event::Round { number, callable } => {
+                eprintln!(
+                    "MAI agent round started round={number} callable_tools={}",
+                    callable.len()
+                );
                 if number > self.round.unwrap_or(0) {
                     self.round = Some(number);
                     self.thinking = None;
-                    self.stream_progress = None;
+                    self.stream_progress = Some(json!({
+                        "round":number,"phase":"model_request","callable_tools":callable,
+                        "reasoning_diagnostics":Value::Null
+                    }));
                 }
             }
             Event::Tool {
@@ -175,12 +191,53 @@ impl Job {
                 arguments,
                 ok,
                 result,
-            } => self.tools.push(json!({
-                "name":name,"arguments":arguments,"ok":ok,
-                "error_type":if ok {Value::Null}else{json!("ToolError")},
-                "result":result.to_string(),
-            })),
-            _ => {}
+            } => {
+                eprintln!("MAI agent tool finished name={name} ok={ok}");
+                self.tools.push(json!({
+                    "name":name,"arguments":arguments,"ok":ok,
+                    "error_type":if ok {Value::Null}else{json!("ToolError")},
+                    "result":result.to_string(),
+                }));
+            }
+            Event::ModelCompleted {
+                number,
+                elapsed_ms,
+                outcome,
+            } => {
+                eprintln!(
+                    "MAI agent model completed round={number} elapsed_ms={elapsed_ms} outcome={outcome}"
+                );
+                if let Some(Value::Object(progress)) = self.stream_progress.as_mut() {
+                    progress.insert("model_elapsed_ms".into(), json!(elapsed_ms));
+                    progress.insert("model_outcome".into(), json!(outcome));
+                }
+            }
+            Event::Recovery {
+                number,
+                recovery,
+                details,
+            } => {
+                eprintln!("MAI agent recovery round={number} kind={recovery}");
+                self.thinking = None;
+                self.stream_progress = Some(json!({
+                    "round":number,"phase":"recovery","recovery_event":recovery,
+                    "reasoning_diagnostics":details
+                }));
+            }
+            Event::Final { answer } => {
+                eprintln!(
+                    "MAI agent final completed round={} answer_chars={}",
+                    self.round.unwrap_or(0),
+                    answer.chars().count()
+                );
+            }
+            Event::Failed { .. } => {
+                eprintln!("MAI agent failed round={}", self.round.unwrap_or(0));
+            }
+            Event::Cancelled => {
+                eprintln!("MAI agent cancelled round={}", self.round.unwrap_or(0));
+            }
+            Event::Started => {}
         }
         self.updated = now();
     }
@@ -1118,6 +1175,7 @@ async fn run_job(request: RunJob) {
             let _model_guard = app.supervisor.acquire(&selected, &cancel).await?;
             let mut model = LlamaCpp::new(config)?
                 .with_streaming(progress_tx)?
+                .with_reasoning_monitor(app.config.reasoning_monitor)?
                 .with_images(images)?
                 .with_system_prompt(mai_runtime::prompts::agent(app.is_owner(&user)))?;
             let mut tools = Registry::new();
@@ -1185,7 +1243,7 @@ async fn run_job(request: RunJob) {
             }
             if app.is_owner(&user) {
                 if let Some(client) = &app.config.manager {
-                    mai_web::lifecycle::client::register(
+                    mai_web::lifecycle::client::register_restart_tool(
                         &mut tools,
                         client.clone(),
                         id.clone(),
@@ -1698,6 +1756,7 @@ mod tests {
                         .join("../../../python/mai/app/static"),
                     workspace_root: None,
                     enable_terminal: false,
+                    reasoning_monitor: true,
                     memory_db: None,
                     segment_db: None,
                     memory_write: false,
@@ -1731,6 +1790,13 @@ mod tests {
         assert!(!owner_terminal_enabled(Some("0")));
         assert!(!owner_terminal_enabled(Some("FALSE")));
         assert!(!owner_terminal_enabled(Some("off")));
+    }
+    #[test]
+    fn reasoning_monitor_defaults_on_and_rejects_ambiguous_settings() {
+        assert!(reasoning_monitor_enabled(None).unwrap());
+        assert!(reasoning_monitor_enabled(Some("TRUE")).unwrap());
+        assert!(!reasoning_monitor_enabled(Some("off")).unwrap());
+        assert!(reasoning_monitor_enabled(Some("maybe")).is_err());
     }
     #[test]
     fn configured_gguf_filename_is_the_model_display_label() {
@@ -1769,6 +1835,7 @@ mod tests {
             ui_dir: PathBuf::from("."),
             workspace_root: None,
             enable_terminal: true,
+            reasoning_monitor: true,
             memory_db: None,
             segment_db: None,
             memory_write: false,

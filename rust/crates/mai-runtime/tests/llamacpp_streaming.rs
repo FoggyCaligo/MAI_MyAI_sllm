@@ -182,6 +182,60 @@ async fn json_compatibility_is_explicit_without_retry_and_http_errors_keep_origi
     }
 }
 
+#[tokio::test]
+async fn repeated_reasoning_stream_is_interrupted_and_recovered_without_partial_replay() {
+    let phrase =
+        "origin branches must be recounted one by one before returning to the same premise. "
+            .repeat(32);
+    let repeated = frame(json!({"reasoning_content":phrase}), Value::Null)
+        + &frame(json!({"reasoning_content":phrase}), Value::Null);
+    let final_body =
+        frame(json!({"content":"recovered answer"}), json!("stop")) + "data: [DONE]\n\n";
+    let (host, server) = serve(vec![
+        (200, "text/event-stream", repeated),
+        (200, "text/event-stream", final_body),
+    ])
+    .await;
+    let (model, _progress) = model(host);
+    let mut engine = Engine::new(model, Registry::new(), Duration::from_secs(10)).unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let result = engine
+        .run("test", &CancellationToken::new(), &tx)
+        .await
+        .unwrap();
+    assert_eq!(result.answer, "recovered answer");
+    assert_eq!(result.rounds, 2);
+    drop(tx);
+    let mut recovery = None;
+    while let Some(event) = rx.recv().await {
+        if let mai_runtime::Event::Recovery {
+            recovery: kind,
+            details,
+            ..
+        } = event
+        {
+            if kind == "reasoning_loop_interrupted" {
+                recovery = Some(details);
+            }
+        }
+    }
+    let recovery = recovery.unwrap();
+    assert_eq!(recovery["status"], "repetition_suspected");
+    assert_eq!(recovery["action"], "interrupt_and_retry");
+    let sent = server.await.unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("REASONING_LOOP_DETECTED"))
+        }));
+}
+
 // A live stream holds its socket after publishing a thinking fragment. This
 // proves both provisional visibility and cancellation while HTTP is still open.
 async fn held_stream() -> (String, Arc<Semaphore>, tokio::task::JoinHandle<()>) {

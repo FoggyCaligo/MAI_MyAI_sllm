@@ -68,6 +68,10 @@ impl Model for ProbeModel {
         }
         self.inner.next(history, available)
     }
+
+    fn recover(&mut self, instruction: &str) -> Result<(), String> {
+        self.inner.recover(instruction)
+    }
 }
 async fn run(
     config: LlamaConfig,

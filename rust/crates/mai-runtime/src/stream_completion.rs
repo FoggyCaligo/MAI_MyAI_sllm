@@ -1,4 +1,5 @@
 //! Incremental llama.cpp SSE assembly. Partial output is never executable.
+use crate::reasoning_monitor::Diagnostic;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -19,12 +20,13 @@ pub struct StreamProgress {
     pub tool_call_fragments: usize,
     pub thinking_truncated: bool,
     pub content_truncated: bool,
+    pub reasoning_diagnostics: Option<Diagnostic>,
 }
 impl StreamProgress {
     pub fn ui_snapshot(&self) -> Value {
         json!({"round":self.round,"chunks":self.chunks,"content":self.content,
             "finish_reason":self.finish_reason,"complete":self.complete,
-            "tool_call_fragments":self.tool_call_fragments,"reasoning_diagnostics":null,
+            "tool_call_fragments":self.tool_call_fragments,"reasoning_diagnostics":self.reasoning_diagnostics,
             "thinking_truncated":self.thinking_truncated,"content_truncated":self.content_truncated})
     }
     pub(crate) fn from_json(data: &Value, round: usize) -> Result<Self, String> {
@@ -140,6 +142,7 @@ pub(crate) struct Completion {
     pub done: bool,
     chunks: usize,
     bytes: usize,
+    reasoning_diagnostics: Option<Diagnostic>,
 }
 impl Completion {
     pub fn consume(&mut self, data: &str) -> Result<(), String> {
@@ -237,6 +240,28 @@ impl Completion {
     pub fn has_visible_output(&self) -> bool {
         !self.thinking.is_empty() || !self.content.is_empty()
     }
+    pub fn thinking(&self) -> &str {
+        &self.thinking
+    }
+    pub fn content_chars(&self) -> usize {
+        self.content.chars().count()
+    }
+    pub fn tool_fragment_count(&self) -> usize {
+        self.tools.len()
+    }
+    pub fn ready_tool_call_count(&self) -> usize {
+        self.tools
+            .values()
+            .filter(|parts| {
+                !parts.name.trim().is_empty()
+                    && serde_json::from_str::<Value>(&parts.arguments)
+                        .is_ok_and(|arguments| arguments.is_object())
+            })
+            .count()
+    }
+    pub fn set_reasoning_diagnostics(&mut self, diagnostic: Diagnostic) {
+        self.reasoning_diagnostics = Some(diagnostic);
+    }
     pub fn progress(&self, round: usize) -> StreamProgress {
         let (thinking, thinking_truncated) = preview(&self.thinking);
         let (content, content_truncated) = preview(&self.content);
@@ -249,6 +274,7 @@ impl Completion {
             chunks: self.chunks,
             finish_reason: self.finish.clone(),
             tool_call_fragments: self.tools.len(),
+            reasoning_diagnostics: self.reasoning_diagnostics.clone(),
             complete: false,
         }
     }

@@ -1,6 +1,7 @@
 use mai_runtime::{
-    validate_arguments, BoxFuture, Call, Engine, Event, Model, ModelStep, Registry, Tool,
-    ToolSchema,
+    reasoning_monitor::{Action, Diagnostic, Status},
+    validate_arguments, BoxFuture, Call, Engine, Event, Model, ModelInterruption, ModelStep,
+    Registry, Tool, ToolSchema,
 };
 use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -603,6 +604,109 @@ async fn changed_successful_calls_are_not_stopped_by_a_fixed_round_limit() {
         .unwrap();
     assert_eq!(outcome.rounds, 42);
     assert_eq!(outcome.answer, "done");
+}
+
+#[tokio::test]
+async fn required_tool_activation_rejects_false_final_then_accepts_real_invocation() {
+    let mut tools = registry(Duration::ZERO, Duration::from_secs(1));
+    tools.require_invocation("echo").unwrap();
+    let model = fake(
+        vec![
+            manual(),
+            ModelStep::Final("claimed success without execution".into()),
+            invoke(json!({"text":"actually run"})),
+            ModelStep::Final("actual receipt observed".into()),
+        ],
+        Duration::ZERO,
+    );
+    let mut engine = Engine::new(model, tools, Duration::from_secs(1)).unwrap();
+    let (out, events) = run(&mut engine, &CancellationToken::new()).await;
+    assert_eq!(out.unwrap().answer, "actual receipt observed");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Recovery { recovery, details, .. }
+            if recovery == "required_tool_not_invoked"
+                && details["pending_tools"] == json!(["echo"])
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Tool { name, .. } if name == "echo"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn required_tool_activation_fails_after_one_structural_retry() {
+    let mut tools = registry(Duration::ZERO, Duration::from_secs(1));
+    tools.require_invocation("echo").unwrap();
+    let model = fake(
+        vec![
+            manual(),
+            ModelStep::Final("first false claim".into()),
+            ModelStep::Final("second false claim".into()),
+        ],
+        Duration::ZERO,
+    );
+    let mut engine = Engine::new(model, tools, Duration::from_secs(1)).unwrap();
+    let (out, events) = run(&mut engine, &CancellationToken::new()).await;
+    assert!(
+        matches!(out, Err(mai_runtime::RunError::Guard(message)) if message.contains("never invoked"))
+    );
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, Event::Final { .. })));
+}
+
+fn repeated_reasoning() -> ModelStep {
+    ModelStep::Interrupted(ModelInterruption::RepeatedReasoning(Diagnostic {
+        status: Status::RepetitionSuspected,
+        thinking_chars: 6000,
+        content_chars: 0,
+        tool_fragment_count: 0,
+        tool_call_ready_count: 0,
+        repetition_mode: None,
+        repeat_checks: 2,
+        recent_similarity: 0.98,
+        semantic_validity: "not_assessed",
+        action: Action::InterruptAndRetry,
+    }))
+}
+
+#[tokio::test]
+async fn repeated_reasoning_recovers_without_becoming_a_partial_answer() {
+    let model = fake(
+        vec![
+            repeated_reasoning(),
+            repeated_reasoning(),
+            repeated_reasoning(),
+            ModelStep::Final("recovered".into()),
+        ],
+        Duration::ZERO,
+    );
+    let mut engine = Engine::new(model, Registry::new(), Duration::from_secs(1)).unwrap();
+    let (out, events) = run(&mut engine, &CancellationToken::new()).await;
+    let out = out.unwrap();
+    assert_eq!(out.answer, "recovered");
+    assert_eq!(out.rounds, 4);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event,
+                Event::Recovery { recovery, .. } if recovery == "reasoning_loop_interrupted"
+            ))
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::Final { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

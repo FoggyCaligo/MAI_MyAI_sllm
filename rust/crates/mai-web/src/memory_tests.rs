@@ -78,6 +78,7 @@ fn config() -> Config {
         ui_dir: PathBuf::from("."),
         workspace_root: None,
         enable_terminal: false,
+        reasoning_monitor: true,
         memory_db: None,
         segment_db: None,
         memory_write: false,
@@ -387,6 +388,12 @@ fn tool_response(name: &str, args: Value) -> Value {
     json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
         "tool_calls":[{"id":format!("call-{name}"),"type":"function",
             "function":{"name":name,"arguments":args.to_string()}}]}}]})
+}
+fn function_schema<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
+    request["tools"].as_array()?.iter().find_map(|tool| {
+        let function = &tool["function"];
+        (function["name"] == name).then_some(function)
+    })
 }
 #[tokio::test]
 async fn explicit_recall_updates_next_model_request_and_new_turn_starts_empty() {
@@ -854,6 +861,30 @@ async fn restart_handoff_requires_stored_answer_completed_job_and_scratch_cleanu
         })
         .await
         .unwrap();
+        {
+            let calls = fake.calls.lock().await;
+            let manual = function_schema(&calls[0], "tool_manual").unwrap();
+            let catalog = manual["parameters"]["properties"]["tools"]["items"]["enum"]
+                .as_array()
+                .unwrap();
+            if mode == "trial" {
+                assert!(!catalog.iter().any(|name| name == "restart"));
+            } else {
+                assert!(catalog.iter().any(|name| name == "restart"));
+                let restart = function_schema(&calls[1], "restart").unwrap();
+                let description = restart["description"].as_str().unwrap();
+                assert!(description.contains("NOT a permanent shutdown"));
+                assert!(description.contains("update=false"));
+                assert!(description.contains("do not request a second UI confirmation"));
+                assert!(description.contains("model runtime"));
+                assert_eq!(
+                    restart["parameters"]["properties"]["update"]["type"],
+                    "boolean"
+                );
+                assert_eq!(restart["parameters"]["required"], json!(["update"]));
+                assert_eq!(restart["parameters"]["additionalProperties"], false);
+            }
+        }
         let events = events.lock().await;
         match mode {
             "success" => assert!(events

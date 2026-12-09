@@ -200,15 +200,42 @@ impl Drop for RunGuard {
         }
     }
 }
-pub fn register(
+const RESTART_TOOL_DESCRIPTION: &str = "Restart the currently running MAI host service so deployed code changes take effect. This is a controlled stop-and-start, NOT a permanent shutdown of MAI or its LLM. An independent native manager survives the old MAI process, stops MAI and its managed model runtime, then launches both again. With update=true, the manager fetches and fast-forwards only origin/dev after checking local changes; with update=false, it restarts the current checkout without fetching code. Current in-flight chat, model and tool operations end and do not automatically resume. Invoke ONLY when the owner's current request explicitly authorizes restart or its established task scope explicitly includes applying completed changes to the running MAI. Do not infer consent from substring matching and do not request a second UI confirmation for an authorized request. Finish file writes and tests first, then call restart as the final tool operation. The result reports only that the independent manager accepted the handoff, NOT that restart completed.";
+
+pub fn register_restart_tool(
     registry: &mut Registry,
     client: Client,
     run_id: String,
     ticket: Ticket,
 ) -> Result<(), String> {
-    registry.register(Tool{schema:ToolSchema{name:"restart".into(),description:"Restart this MAI host through its independent native manager. update=true fetches and fast-forwards only origin/dev after checking local changes. Invoke only when the current owner's request explicitly authorizes restart or applying completed changes; otherwise ask in chat. Never infer consent by substring matching. Finish writes/tests first and make this the final tool operation. Accepted means a handoff, not successful restart. The old chat and tool operations are not resumed.".into(),parameters:json!({"type":"object","properties":{"update":{"type":"boolean"}},"required":["update"],"additionalProperties":false})},timeout:Duration::from_secs(60),invoke:Arc::new(move|args|{
-        let client=client.clone();let run=run_id.clone();let ticket=ticket.clone();
-        Box::pin(async move{ticket.lock().await.attempted=true;let receipt=client.prepare(&run,args["update"].as_bool().ok_or("update boolean required")?).await?;ticket.lock().await.receipt=Some(receipt.clone());serde_json::to_value(receipt).map_err(|e|e.to_string())})
-    })})?;
+    registry.register(Tool {
+        schema: ToolSchema {
+            name: "restart".into(),
+            description: RESTART_TOOL_DESCRIPTION.into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"update":{"type":"boolean"}},
+                "required":["update"],
+                "additionalProperties":false
+            }),
+        },
+        timeout: Duration::from_secs(60),
+        invoke: Arc::new(move |args| {
+            let client = client.clone();
+            let run = run_id.clone();
+            let ticket = ticket.clone();
+            Box::pin(async move {
+                ticket.lock().await.attempted = true;
+                let receipt = client
+                    .prepare(
+                        &run,
+                        args["update"].as_bool().ok_or("update boolean required")?,
+                    )
+                    .await?;
+                ticket.lock().await.receipt = Some(receipt.clone());
+                serde_json::to_value(receipt).map_err(|e| e.to_string())
+            })
+        }),
+    })?;
     registry.mark_terminal("restart")
 }
