@@ -556,7 +556,9 @@ async fn job_api_exposes_live_thinking_without_publishing_a_provisional_answer()
 }
 #[tokio::test]
 async fn incomplete_stream_does_not_write_memory_or_complete_an_answer() {
-    let (_dir, app, fake, server) = fixture(true, r#"{"facts":["must not store"]}"#).await;
+    let (dir, mut app, fake, server) = fixture(true, r#"{"facts":["must not store"]}"#).await;
+    let chat = dir.path().join("chat.sqlite3");
+    app.store = Some(Arc::new(store::Store::open(&chat).unwrap()));
     let release = Arc::new(Semaphore::new(1));
     *fake.stream.lock().await = Some(ControlledStream {
         prefix: stream_frame(
@@ -583,6 +585,28 @@ async fn incomplete_stream_does_not_write_memory_or_complete_an_answer() {
     assert_eq!(result["thinking"], "partial thought");
     assert_eq!(result["stream_progress"]["complete"], false);
     assert!(result["error"].as_str().unwrap().contains("missing [DONE]"));
+    let visible_history = app
+        .store
+        .as_ref()
+        .unwrap()
+        .messages("stable-owner", "test", None, false)
+        .unwrap();
+    let persisted_error = visible_history.last().unwrap();
+    assert_eq!(persisted_error["role"], "assistant");
+    assert_eq!(persisted_error["metadata"]["kind"], "error");
+    assert!(persisted_error["content"]
+        .as_str()
+        .unwrap()
+        .contains("missing [DONE]"));
+    let model_history = app
+        .store
+        .as_ref()
+        .unwrap()
+        .messages("stable-owner", "test", None, true)
+        .unwrap();
+    assert!(model_history
+        .iter()
+        .all(|message| message["role"] != "assistant"));
     assert_eq!(fake.calls.lock().await.len(), 1); // No extraction request.
     let count: i64 = Connection::open(app.config.memory_db.as_ref().unwrap())
         .unwrap()

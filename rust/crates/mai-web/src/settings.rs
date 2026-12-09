@@ -461,6 +461,10 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
         .unwrap_or("1024")
         .parse()
         .map_err(|_| "invalid VRAM safety threshold")?;
+    // llama.cpp only starts its background model measurement workers when the
+    // router memory margin is enabled. The supervisor consumes those measured
+    // values and applies the stricter MAI budget before requesting a load.
+    let router_memory_margin = policy.min_vram_mib.to_string();
     let supervisor = Arc::new(ModelSupervisor::new(policy, Arc::new(PhysicalRam))?);
     supervisor.check_ram()?;
     let logs = state_dir
@@ -471,6 +475,8 @@ pub async fn start_llama(loaded: &Loaded) -> Result<ManagedLlama, String> {
     command.args(["--models-preset"]).arg(ini_path).args([
         "--models-max",
         "1",
+        "--models-memory-margin",
+        &router_memory_margin,
         "--host",
         "127.0.0.1",
         "--port",
@@ -712,6 +718,8 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/v1/models");
         let response: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
         assert_eq!(response["data"][0]["id"], loaded.config.model);
+        assert_eq!(response["fit_enabled"], false);
+        assert_eq!(response["memory_margin"], 1024);
         managed.close().await;
         assert!(managed.child.try_wait().unwrap().is_some());
         assert!(
