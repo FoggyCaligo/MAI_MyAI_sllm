@@ -50,7 +50,8 @@ async fn search(query: &str, max: usize) -> Result<Value, String> {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        Err("Chromium returned no recognizable search results".into())
+        let diagnostic = page.evaluate("JSON.stringify({title:document.title,url:location.origin+location.pathname,challenge:!!document.querySelector('form[action*=sorry],iframe[src*=recaptcha]'),headings:document.querySelectorAll('h3').length})").await.ok().and_then(|v| v.into_value::<String>().ok()).unwrap_or_default();
+        Err(format!("Chromium returned no recognizable search results; page: {diagnostic}"))
     }.await;
     let _ = tokio::time::timeout(Duration::from_secs(5), browser.close()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
