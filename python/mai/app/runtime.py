@@ -395,7 +395,15 @@ class MAIRuntime:
             tool_result_store=tool_result_store,
         )
 
-        messages: list[Mapping[str, Any]] = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
+        local_now = datetime.now().astimezone()
+        weekdays = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        current_clock = (
+            f"Current date: {local_now.date().isoformat()} ({weekdays[local_now.weekday()]})\n"
+            f"Current local time: {local_now.isoformat(timespec='seconds')}\n"
+            f"Timezone: {local_now.tzname()} (host local timezone)\n"
+            "This is the current request's host-local clock; message timestamps below are historical UTC timestamps.\n\n"
+        )
+        messages: list[Mapping[str, Any]] = [{"role": "system", "content": current_clock + AGENT_SYSTEM_PROMPT}]
         messages.extend(_timestamped_message(message) for message in prior_messages)
         model_created_at = time.time() if user_created_at is None else user_created_at
         model_prompt = _timestamped_message({"role": "user", "content": model_prompt,
