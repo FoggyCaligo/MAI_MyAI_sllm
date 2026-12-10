@@ -209,6 +209,44 @@ pub async fn fetch(raw: &str, max_chars: usize) -> Result<Value, String> {
     )
 }
 pub async fn search(query: &str, max: usize) -> Result<Value, String> {
+    if query.trim().is_empty() || query.chars().count() > 4096 || !(1..=50).contains(&max) {
+        return Err("invalid search query/result limit".into());
+    }
+    match search_html(query, max).await {
+        Ok(result) => Ok(result),
+        Err(html_error) => match search_lite(query, max).await {
+            Ok(result) => Ok(result),
+            Err(lite_error) => Err(format!("DuckDuckGo HTML: {html_error}; Lite: {lite_error}")),
+        },
+    }
+}
+
+async fn search_lite(query: &str, max: usize) -> Result<Value, String> {
+    let mut endpoint = Url::parse("https://lite.duckduckgo.com/lite/").unwrap();
+    endpoint.query_pairs_mut().append_pair("q", query).append_pair("kl", "kr-kr");
+    let page = get(endpoint.as_str()).await?;
+    let source = page_text(&page)?;
+    let doc = Html::parse_document(&source);
+    if doc.select(&selector("form#challenge-form")?).next().is_some() {
+        return Err("DuckDuckGo Lite requires a browser challenge".into());
+    }
+    let mut results = Vec::new();
+    for link in doc.select(&selector("a.result-link")?) {
+        let Some(href) = link.value().attr("href") else { continue; };
+        let Ok(target) = endpoint.join(href) else { continue; };
+        let resolved = target.query_pairs().find(|(k, _)| k == "uddg")
+            .map(|(_, v)| v.into_owned()).unwrap_or_else(|| target.to_string());
+        let Ok(resolved) = url(&resolved) else { continue; };
+        results.push(json!({"rank":results.len()+1,"title":link.text().collect::<String>(),"url":resolved.to_string(),"snippet":""}));
+        if results.len() >= max { break; }
+    }
+    if results.is_empty() {
+        return Err("DuckDuckGo Lite returned no recognizable results".into());
+    }
+    Ok(json!({"query":query,"provider":"duckduckgo_lite","results":results,"max_results":max,"complete":false}))
+}
+
+async fn search_html(query: &str, max: usize) -> Result<Value, String> {
     if query.trim().is_empty() || query.chars().count() > 4096 || max == 0 || max > 50 {
         return Err("invalid search query/result limit".into());
     }
@@ -269,7 +307,7 @@ pub async fn search(query: &str, max: usize) -> Result<Value, String> {
 }
 pub fn register_web(registry: &mut Registry) -> Result<(), String> {
     registry.register(Tool{schema:ToolSchema{name:"web_fetch".into(),description:"Fetch a public HTTP(S) text/HTML/JSON page. Each redirect is validated. Private networks and browser login sessions are unsupported; use the explicit browser tool when needed.".into(),parameters:json!({"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","minimum":1,"maximum":1000000}},"required":["url"],"additionalProperties":false})},timeout:Duration::from_secs(90),invoke:Arc::new(|args|Box::pin(async move{fetch(args["url"].as_str().ok_or("URL required")?,args["max_chars"].as_u64().unwrap_or(33333)as usize).await}))})?;
-    registry.register(Tool{schema:ToolSchema{name:"web_search".into(),description:"Search public web results using DuckDuckGo HTML. Returns observed titles, URLs and snippets; errors or challenges are explicit and never silently retried with another provider.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"max_results":{"type":"integer","minimum":1,"maximum":50}},"required":["query"],"additionalProperties":false})},timeout:Duration::from_secs(90),invoke:Arc::new(|args|Box::pin(async move{search(args["query"].as_str().ok_or("query required")?,args["max_results"].as_u64().unwrap_or(10)as usize).await}))})
+    registry.register(Tool{schema:ToolSchema{name:"web_search".into(),description:"Search public web results using DuckDuckGo HTML with Lite fallback. Returns observed titles and URLs; challenges are reported explicitly.".into(),parameters:json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"max_results":{"type":"integer","minimum":1,"maximum":50}},"required":["query"],"additionalProperties":false})},timeout:Duration::from_secs(140),invoke:Arc::new(|args|Box::pin(async move{search(args["query"].as_str().ok_or("query required")?,args["max_results"].as_u64().unwrap_or(10)as usize).await}))})
 }
 #[cfg(test)]
 mod tests {
