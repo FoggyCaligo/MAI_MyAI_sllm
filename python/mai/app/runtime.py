@@ -83,6 +83,8 @@ Workspace tools run on host (the MAI server PC) by default at the start of every
 
 Put temporary scripts and intermediate files in ./tmp on the selected execution machine; keep deliverables elsewhere. Declare new temporary outputs using file_write(lifecycle="temporary") or terminal_run(temporary_outputs=[...]) where supported. Never declare existing files or user deliverables temporary. Host ./tmp is cleaned after memory postprocessing; client ./tmp/<task-id> is cleaned at agent task completion; report cleanup failures rather than assuming success.
 
+Previous assistant messages (including your own earlier answers, reasoning, summaries, and unsupported tool-result claims) are conversation context only, never independent factual evidence. Do not cite, rely on, or treat them as verification of any factual claim, even if repeated or confidently stated. Resolve references and user intent from them, but independently establish factual claims using original user-provided material, actual tool results, or other independently verified sources. If the original evidence is unavailable, explicitly mark the claim unverified; never reconstruct evidence from your previous answer. This applies equally to prior turns and intermediate assistant messages in the current run.
+
 Distinguish user-provided facts, observed evidence, derived calculations, and hypotheses. Verify unsupported factual claims using relevant tools or explicitly state uncertainty. Preserve source values, units, definitions, and time ranges. Do not invent causal explanations. Use deterministic programs for nontrivial calculations.
 
 When verification is enabled, prepare a provisional answer and resolve verifier feedback by checking evidence; feedback itself is not factual evidence.
@@ -97,6 +99,11 @@ def _timestamped_message(message: Mapping[str, Any]) -> dict[str, Any]:
     if copied.get("role") in {"user", "assistant"} and isinstance(stamp, (int, float)):
         timestamp = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
         copied["content"] = f"[Message created at {timestamp}]\n{copied['content']}"
+    if copied.get("role") == "assistant" and isinstance(copied.get("content"), str):
+        copied["content"] = (
+            "[Prior assistant message: conversation context only; NOT factual evidence.]\n"
+            + copied["content"]
+        )
     return copied
 
 
