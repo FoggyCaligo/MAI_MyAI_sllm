@@ -16,16 +16,25 @@ async fn search(query: &str, max: usize) -> Result<Value, String> {
     }
     let (mut browser, mut handler) = Browser::launch(config.build().map_err(|e| e.to_string())?)
         .await.map_err(|e| e.to_string())?;
+    let diagnostics = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handler_diagnostics = diagnostics.clone();
     let pump = tokio::spawn(async move {
         while let Some(event) = handler.next().await {
-            if event.is_err() { break; }
+            if let Err(error) = event {
+                eprintln!("Chromium CDP event error: {error}");
+                if let Ok(mut errors) = handler_diagnostics.lock() {
+                    if errors.len() == 8 { errors.remove(0); }
+                    errors.push(error.to_string());
+                }
+            }
         }
+        eprintln!("Chromium CDP event stream ended");
     });
     let result = async {
-        let page = browser.new_page(url.as_str()).await.map_err(|e| e.to_string())?;
+        let page = browser.new_page(url.as_str()).await.map_err(|e| format!("CDP new_page: {e}"))?;
         let script = format!(r#"JSON.stringify(Array.from(document.querySelectorAll('a:has(h3)')).slice(0, {}).map(a=>({{title:a.querySelector('h3').innerText,url:a.href}})))"#, max);
         for _ in 0..12 {
-            let raw: String = page.evaluate(script.as_str()).await.map_err(|e| e.to_string())?
+            let raw: String = page.evaluate(script.as_str()).await.map_err(|e| format!("CDP evaluate: {e}"))?
                 .into_value().map_err(|e| e.to_string())?;
             let rows: Vec<Value> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             let mut seen = HashSet::new();
@@ -46,7 +55,10 @@ async fn search(query: &str, max: usize) -> Result<Value, String> {
     let _ = tokio::time::timeout(Duration::from_secs(5), browser.close()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
     pump.abort();
-    result
+    result.map_err(|error: String| {
+        let details = diagnostics.lock().map(|errors| errors.join("; ")).unwrap_or_default();
+        if details.is_empty() { error } else { format!("{error}; CDP events: {details}") }
+    })
 }
 
 pub fn register_search(registry: &mut Registry, cancel: CancellationToken) -> Result<(), String> {
