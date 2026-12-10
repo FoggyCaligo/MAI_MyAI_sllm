@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 description = "MAI native async agent execution runtime"
 
 [dependencies]
+chromiumoxide = { version = "0.7", default-features = false, features = ["tokio-runtime"] }
+futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }

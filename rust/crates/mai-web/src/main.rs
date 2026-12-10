@@ -19,7 +19,7 @@ use axum::{
     Json, Router,
 };
 use mai_runtime::{
-    aside_browser::{register_aside_browser, AsideBrowser, AsideConfig},
+    aside_browser::{AsideBrowser, AsideConfig},
     file_mutations::{register_run_file_tools, RunFiles},
     llamacpp::{LlamaConfig, LlamaCpp},
     memory_postprocess::{
@@ -1183,9 +1183,7 @@ async fn run_job(request: RunJob) {
             mai_runtime::web::register_web(&mut tools)?;
             mai_runtime::market::register_market(&mut tools)?;
             if app.is_owner(&user) {
-                if let Some(browser) = &aside_browser {
-                    register_aside_browser(&mut tools, browser.clone(), cancel.clone())?;
-                }
+                mai_runtime::native_browser::register_search(&mut tools, cancel.clone())?;
             }
             // The stable Python db_id is the memory owner, not the login name.
             // Search always opens a read-only connection, even when postprocessing

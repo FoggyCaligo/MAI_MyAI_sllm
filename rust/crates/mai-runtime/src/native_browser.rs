@@ -1,0 +1,80 @@
+//! Owner-only, isolated Chromium search. Native HTTP remains independent.
+use crate::Registry;
+use chromiumoxide::{Browser, BrowserConfig};
+use futures::StreamExt;
+use serde_json::{json, Value};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+async fn search(query: &str, max: usize) -> Result<Value, String> {
+    let mut url = reqwest::Url::parse("https://www.google.com/search").map_err(|e| e.to_string())?;
+    url.query_pairs_mut().append_pair("q", query).append_pair("hl", "ko");
+    let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut config = BrowserConfig::builder().user_data_dir(profile.path());
+    if let Some(path) = std::env::var_os("MAI_RUST_CHROME_PATH") {
+        config = config.chrome_executable(std::path::PathBuf::from(path));
+    }
+    let (mut browser, mut handler) = Browser::launch(config.build().map_err(|e| e.to_string())?)
+        .await.map_err(|e| e.to_string())?;
+    let pump = tokio::spawn(async move {
+        while let Some(event) = handler.next().await {
+            if event.is_err() { break; }
+        }
+    });
+    let result = async {
+        let page = browser.new_page(url.as_str()).await.map_err(|e| e.to_string())?;
+        let script = format!(r#"JSON.stringify(Array.from(document.querySelectorAll('a:has(h3)')).slice(0, {}).map(a=>({{title:a.querySelector('h3').innerText,url:a.href}})))"#, max);
+        for _ in 0..12 {
+            let raw: String = page.evaluate(script.as_str()).await.map_err(|e| e.to_string())?
+                .into_value().map_err(|e| e.to_string())?;
+            let rows: Vec<Value> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let mut seen = HashSet::new();
+            let mut results = Vec::new();
+            for row in rows {
+                let (Some(title), Some(raw)) = (row["title"].as_str(), row["url"].as_str()) else { continue; };
+                let Ok(target) = reqwest::Url::parse(raw) else { continue; };
+                if !matches!(target.scheme(), "https" | "http") || target.host_str().is_none() || !target.username().is_empty() || target.password().is_some() || !seen.insert(target.to_string()) { continue; }
+                results.push(json!({"rank":results.len()+1,"title":title,"url":target.as_str(),"snippet":""}));
+            }
+            if !results.is_empty() {
+                return Ok(json!({"query":query,"provider":"chromiumoxide_google","results":results,"max_results":max,"complete":false}));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Err("Chromium returned no recognizable search results".into())
+    }.await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), browser.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
+    pump.abort();
+    result
+}
+
+pub fn register_search(registry: &mut Registry, cancel: CancellationToken) -> Result<(), String> {
+    if std::env::var("MAI_RUST_ENABLE_NATIVE_BROWSER").ok().as_deref() == Some("0") { return Ok(()); }
+    let Some(mut tool) = registry.take("web_search") else { return Ok(()); };
+    let fallback = tool.invoke.clone();
+    tool.timeout = Duration::from_secs(240);
+    tool.schema.description = "Search public web using isolated native Chromium, with independent DuckDuckGo fallback.".into();
+    tool.invoke = Arc::new(move |args| {
+        let cancel = cancel.clone();
+        let fallback = fallback.clone();
+        Box::pin(async move {
+            let query = args["query"].as_str().ok_or("query required")?;
+            let max = args["max_results"].as_u64().unwrap_or(10) as usize;
+            if query.trim().is_empty() || query.chars().count() > 4096 || !(1..=50).contains(&max) { return Err("invalid search query/result limit".into()); }
+            let error = tokio::select! {
+                _ = cancel.cancelled() => return Err("web search cancelled".into()),
+                result = tokio::time::timeout(Duration::from_secs(60), search(query,max)) => match result {
+                    Ok(Ok(value)) => return Ok(value),
+                    Ok(Err(error)) => error,
+                    Err(_) => "Chromium search timed out".into(),
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => Err("web search cancelled".into()),
+                result = fallback(args) => result.map_err(|e| format!("Chromium: {error}; native search: {e}")),
+            }
+        })
+    });
+    registry.register(tool)
+}
