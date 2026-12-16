@@ -15,7 +15,7 @@ from mai.tools.registry import ToolRegistry
 def test_worker_exposes_all_worker_portable_services():
     worker = build_registry()
     assert {
-        "market_data",
+        "calculator", "market_data",
         "document_read", "file_write", "terminal_run", "code_symbols", "document_edit",
     }.issubset(worker.names())
     for name in ("web_search", "web_fetch", "browser_open", "browser_snapshot",
@@ -49,6 +49,7 @@ def test_remote_service_without_connection_fails_and_does_not_run_locally():
     )
 
     async def exercise():
+        assert host.has("calculator")
         assert host.has("market_data")
         with pytest.raises(RemoteExecutionError, match="No authenticated connected remote worker"):
             workspace.switch("client")
@@ -147,6 +148,7 @@ def test_remote_worker_doubles_native_timeouts_without_changing_local_defaults(t
                     else definition.timeout_seconds * REMOTE_TOOL_TIMEOUT_MULTIPLIER)
         assert remote.get(definition.name).timeout_seconds == expected
     assert not remote.has("browser_open")
+    assert remote.get("calculator").timeout_seconds == 40
 
 
 def test_remote_transport_budget_covers_terminal_execution():

@@ -15,7 +15,7 @@ def test_remote_python_worker_reuses_local_native_schema():
     assert not registry.has("code_search")
     assert registry.has("code_symbols")
     assert not registry.has("current_time")
-    assert not registry.has("calculator")
+    assert registry.has("calculator")
     assert registry.has("market_data")
     assert not registry.has("web_search")
     assert not registry.has("web_fetch")

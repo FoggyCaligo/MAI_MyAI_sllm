@@ -30,7 +30,7 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
     for name in (
         "memory_search", "document_read", "file_write", "code_symbols", "code_edit",
         "terminal_run", "document_edit", "web_search",
-        "web_fetch", "market_data", "browser_open",
+        "web_fetch", "market_data", "calculator", "browser_open",
         "restart", "file_download_link", "tool_result_read", "switch_workspace",
     ):
         assert registry.has(name), name
@@ -39,7 +39,7 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
                    for name in registry.names())
     assert not registry.has("remote__switch_workspace")
     assert not {"file_list", "file_search", "file_delete", "file_move", "file_copy",
-                "code_read", "code_search", "calculator", "current_time", "csv_aggregate"}.intersection(registry.names())
+                "code_read", "code_search", "current_time", "csv_aggregate"}.intersection(registry.names())
     assert set(registry.get("memory_search").native_schema()["function"]["parameters"]["properties"]) == {
         "node_id", "keyword", "query", "limit",
     }
@@ -52,5 +52,25 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
     }))
     assert output.read_text(encoding="utf-8") == "direct-native"
     assert result is not None
+    calculation = asyncio.run(registry.get("calculator").invoke({"expression": "7 + 5"}))
+    assert calculation["result"] == "12"
     switch = asyncio.run(registry.get("switch_workspace").invoke({"target": "host"}))
     assert switch["changed"] is False
+
+
+def test_trial_registry_exposes_calculator_without_owner_tools(tmp_path):
+    runtime = SimpleNamespace(
+        cwd=tmp_path,
+        memory=object(),
+        upload_root=tmp_path / "uploads",
+        download_links=SimpleNamespace(create=lambda *a, **kw: {}),
+    )
+    trial = AccessPrincipal(user_id="trial", db_id="trial-db", role=AccessRole.TRIAL)
+    registry = MAIRuntime._registry_for(
+        runtime, trial, WorkingGraph(), ToolResultStore(max_inline_chars=10666),
+        BrowserSessionManager(),
+    )
+
+    assert registry.has("calculator")
+    assert not registry.has("terminal_run")
+    assert not registry.has("restart")
