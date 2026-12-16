@@ -384,29 +384,53 @@ async fn browser_search(browser: &AsideBrowser, cancel: &CancellationToken, quer
     let literal = serde_json::to_string(endpoint.as_str()).map_err(|e| e.to_string())?;
     let code = format!(r#"var maiSearchPage = await openTab({literal});
 await maiSearchPage.locator('a:has(h3)').first().waitFor({{timeout: 12000}});
-JSON.stringify(await maiSearchPage.locator('a:has(h3)').evaluateAll(links => links.slice(0, {max}).map(a => ({{title:a.querySelector('h3').innerText,url:a.href,snippet:''}}))))"#);
+console.log(JSON.stringify(await maiSearchPage.locator('a:has(h3)').evaluateAll(links => links.slice(0, {max}).map(a => ({{title:a.querySelector('h3').innerText,url:a.href,snippet:''}})))))"#);
     let response = browser.invoke(json!({"action":"call","name":"repl","arguments":{"title":"MAI public web search","code":code}}), cancel).await?;
-    let mut candidates = Vec::new();
-    if let Some(value) = response.get("structuredContent") {
-        candidates.push(value.clone());
-    }
-    if let Some(items) = response["content"].as_array() {
-        for item in items {
-            if let Some(raw) = item["text"].as_str() {
-                if let Ok(value) = serde_json::from_str::<Value>(raw) {
-                    candidates.push(value);
+    normalize_search(query, max, vec![response])
+}
+
+// MCP REPL implementations may wrap console output in nested JSON or text.
+fn search_candidates(value: Value, depth: usize, out: &mut Vec<Value>) {
+    if depth > 8 || out.len() >= 128 { return; }
+    match value {
+        Value::String(raw) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                search_candidates(parsed, depth + 1, out);
+            } else {
+                for line in raw.lines().take(128) {
+                    let line = line.trim();
+                    if let Ok(parsed) = serde_json::from_str::<Value>(line) {
+                        search_candidates(parsed, depth + 1, out);
+                    } else if let Some(start) = line.find("[{") {
+                        if let Some(end) = line.rfind("}]") {
+                            if end >= start {
+                                if let Ok(parsed) = serde_json::from_str::<Value>(&line[start..end+2]) {
+                                    search_candidates(parsed, depth + 1, out);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        Value::Array(items) => {
+            if items.iter().any(|v| v["title"].is_string() && v["url"].is_string()) {
+                out.push(Value::Array(items));
+            } else {
+                for item in items { search_candidates(item, depth + 1, out); }
+            }
+        }
+        Value::Object(fields) => {
+            for (_, item) in fields { search_candidates(item, depth + 1, out); }
+        }
+        _ => {}
     }
-    normalize_search(query, max, candidates)
 }
 
 fn normalize_search(query: &str, max: usize, candidates: Vec<Value>) -> Result<Value, String> {
-    for candidate in candidates {
-        let value = if let Some(raw) = candidate.as_str() {
-            serde_json::from_str::<Value>(raw).unwrap_or(Value::Null)
-        } else { candidate };
+    let mut decoded = Vec::new();
+    for candidate in candidates { search_candidates(candidate, 0, &mut decoded); }
+    for value in decoded {
         let Some(rows) = value.as_array().or_else(|| value["results"].as_array()) else { continue; };
         let mut seen = BTreeSet::new();
         let mut results = Vec::new();
@@ -429,7 +453,7 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
     let fallback = tool.invoke.clone();
     // One failed browser attempt per MAI request; never replay an interrupted REPL.
     let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fallback_failure = Arc::new(Mutex::new(None::<String>));
+
     tool.schema.description = "Search public web results. Uses the configured Aside browser first and native DuckDuckGo as fallback. Returns observed titles and URLs; never invents results.".into();
     tool.timeout = Duration::from_secs(180);
     tool.invoke = Arc::new(move |args| {
@@ -437,7 +461,7 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
         let cancel = cancel.clone();
         let fallback = fallback.clone();
         let unavailable = unavailable.clone();
-        let fallback_failure = fallback_failure.clone();
+
         Box::pin(async move {
             use std::sync::atomic::Ordering;
             let query = args["query"].as_str().ok_or("query required")?;
@@ -452,10 +476,6 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
                 unavailable.store(true, Ordering::Release);
             }
             if cancel.is_cancelled() { return Err("web search cancelled".into()); }
-            let mut failed = fallback_failure.lock().await;
-            if let Some(error) = failed.as_ref() {
-                return Err(format!("All web search backends unavailable for this request: {error}. Do not repeat searches."));
-            }
             match fallback(args).await {
                 Ok(mut result) => {
                     result["fallback_from"] = json!("aside");
@@ -463,7 +483,6 @@ fn integrate_search(registry: &mut Registry, browser: Arc<AsideBrowser>, cancel:
                 }
                 Err(error) => {
                     let message = format!("Aside: {aside_error}; DuckDuckGo: {error}");
-                    *failed = Some(message.clone());
                     Err(format!("All web search backends failed: {message}. Do not repeat searches."))
                 },
             }
@@ -510,6 +529,8 @@ mod tests {
         assert_eq!(result["results"].as_array().unwrap().len(), 2);
         assert_eq!(result["results"][1]["rank"], 2);
         assert!(normalize_search("test", 2, vec![json!({"error":"challenge"})]).is_err());
+        let wrapped = json!({"content":[{"text":"console: [{\"title\":\"Example\",\"url\":\"https://example.com/\"}]"}]});
+        assert_eq!(normalize_search("test", 2, vec![wrapped]).unwrap()["results"][0]["title"], "Example");
     }
 
     fn fixture(mode: &str) -> (tempfile::TempDir, Arc<AsideBrowser>) {

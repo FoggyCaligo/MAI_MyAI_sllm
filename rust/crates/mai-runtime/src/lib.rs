@@ -672,3 +672,5 @@ pub fn validate_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub mod native_browser;

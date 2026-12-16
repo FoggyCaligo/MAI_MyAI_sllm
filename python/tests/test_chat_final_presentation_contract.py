@@ -33,6 +33,15 @@ def test_server_only_finalizes_after_agent_returns():
     assert 'chat_job_store.complete(job_id, payload)' in backend
 
 
+def test_transient_poll_failure_keeps_the_detached_job_connected():
+    poll = RESUMABLE.split("  async function pollJob(jobId) {", 1)[1].split(
+        "  async function submitDetachedChat(init) {", 1,
+    )[0]
+    assert "await sleep(pollDelayMs);\n        continue;" in poll
+    assert "Connection lost while checking chat status." not in poll
+    assert "localStorage.removeItem(storageKey);" not in poll.split("if (res.status === 401)", 1)[0]
+
+
 def test_markdown_timestamp_filter_is_executable_not_comment_text():
     marker = "  function renderMarkdown(source) {"
     source = UI.split(marker, 1)[1].split("    const flush=", 1)[0]

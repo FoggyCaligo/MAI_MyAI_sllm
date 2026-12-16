@@ -6,11 +6,12 @@ public HTTP(S) destinations and validates every redirect target before access.
 from __future__ import annotations
 
 import ipaddress
+import os
 import logging
 import math
 import socket
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -96,12 +97,65 @@ def _is_search_timeout(exc: BaseException) -> bool:
     return False
 
 
+def _chromium_search(query: str, max_results: int) -> dict[str, object]:
+    """Independent Python Chromium search; no Rust binary or external account."""
+    from playwright.sync_api import sync_playwright
+
+    results = []
+    seen = set()
+    with sync_playwright() as playwright:
+        options = {"headless": True}
+        if os.getenv("MAI_PYTHON_CHROME_PATH"):
+            options["executable_path"] = os.environ["MAI_PYTHON_CHROME_PATH"]
+        browser = playwright.chromium.launch(**options)
+        try:
+            context = browser.new_context(accept_downloads=False, service_workers="block")
+            def authorize(route):
+                try:
+                    _validate_public_url(route.request.url)
+                except (ValueError, RuntimeError):
+                    route.abort()
+                else:
+                    route.continue_()
+            context.route("**/*", authorize)
+            page = context.new_page()
+            page.goto("https://www.google.com/search?" + urlencode({"q": query, "hl": "ko"}),
+                      wait_until="domcontentloaded", timeout=30000)
+            page.locator("a:has(h3)").first.wait_for(timeout=12000)
+            for item in page.locator("a:has(h3)").evaluate_all(
+                "(nodes) => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
+            ):
+                url = item.get("url", "")
+                parsed = urlsplit(url)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or url in seen:
+                    continue
+                seen.add(url)
+                results.append({"rank": len(results)+1, "title": _compact_search_text(item.get("title"), max_chars=200), "url": url, "snippet": ""})
+                if len(results) >= max_results:
+                    break
+            if not results:
+                raise RuntimeError("Chromium returned no recognizable search results")
+        finally:
+            browser.close()
+    return {"query": query, "provider": "playwright_chromium", "results": results,
+            "status": "results", "message": None, "search_scope": "requested_query",
+            "suggested_next_action": None}
+
+
 def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dict[str, object]:
     clean_query = query.strip()
     if not clean_query:
         raise ValueError("query must be non-empty")
     if not 1 <= max_results <= WEB_SEARCH_MAX_RESULTS:
         raise ValueError(f"max_results must be between 1 and {WEB_SEARCH_MAX_RESULTS}")
+
+    browser_error = None
+    if os.getenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1") != "0":
+        try:
+            return _chromium_search(clean_query, max_results)
+        except Exception as exc:
+            browser_error = f"{type(exc).__name__}: {exc}"
+            _LOG.warning("Chromium search failed; falling back to ddgs: %s", browser_error)
 
     results_per_page = max(1, math.ceil(max_results / WEB_SEARCH_PAGE_COUNT))
     merged: list[dict[str, Any]] = []
@@ -180,7 +234,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
             page, completed_pages, clean_query,
         )
         raise WebSearchError(
-            query=clean_query, page=page, completed_pages=completed_pages, original=exc,
+            query=clean_query, page=page, completed_pages=completed_pages, original=RuntimeError(f"Chromium: {browser_error}; ddgs: {exc}") if browser_error else exc,
         ) from exc
 
     results = [
@@ -190,6 +244,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
     return {
         "query": clean_query,
         "provider": "ddgs",
+        "chromium_error": browser_error,
         "provider_pages": completed_pages,
         "fallback_backend": "google" if fallback_pages else None,
         "fallback_pages": fallback_pages,
