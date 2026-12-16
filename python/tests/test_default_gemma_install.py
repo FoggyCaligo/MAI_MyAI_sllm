@@ -6,7 +6,7 @@ import pytest
 from portable import install_default_model as installer
 
 
-def test_ornith_q8_default_matches_settings_and_verified_manifest():
+def test_ornith_q4_default_matches_settings_and_verified_manifest():
     from portable.resolve_llamacpp_settings import read_config
 
     settings = read_config(Path(__file__).resolve().parents[1] / "settings.yaml")
@@ -14,8 +14,8 @@ def test_ornith_q8_default_matches_settings_and_verified_manifest():
     assert default.parent == installer.ORNITH_DIRECTORY
     assert default.name == installer.ORNITH_ARTIFACTS[0][0]
     assert installer.ORNITH_ARTIFACTS[0] == (
-        "Ornith-1.5-9B-Q8_0.gguf",
-        "22086870b009dbe9815ee752c48a82de930118a7c5ce5599590892ae03b8b010",
+        "Ornith-1.5-9B-Q4_K_M.gguf",
+        "70c112196e0b7023803c9762752e46d29e612a92c83f995bc3ba1ceb07e8fab6",
     )
     assert installer.ORNITH_ARTIFACTS[1][0] == "mmproj-Ornith-1.5-9B-BF16.gguf"
 
