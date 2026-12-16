@@ -331,12 +331,13 @@
           headers: headersWithAuth(),
           cache: 'no-store',
         });
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        return jsonResponse({
-          error_type: error instanceof Error ? error.name : 'NetworkError',
-          detail: detail || 'Connection lost while checking chat status.',
-        }, 503);
+      } catch (_) {
+        // The detached server job keeps running across a temporary browser,
+        // mobile-network, or Funnel disconnect. Keep the same job id and
+        // resume polling instead of turning one failed status request into a
+        // terminal chat error.
+        await sleep(pollDelayMs);
+        continue;
       }
 
       if (res.status === 401) return res;
