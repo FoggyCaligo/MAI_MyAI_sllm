@@ -54,13 +54,31 @@ def test_gateway_guards_external_client_and_streams_response(monkeypatch, tmp_pa
     asyncio.run(upstream.aclose())
 
 
+def test_gateway_resumes_once_ram_recovers(monkeypatch):
+    samples = iter([4491, 6144])
+    monkeypatch.setattr(llamacpp_router, "available_ram_bytes", lambda: next(samples) * 1024**2)
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == "/models":
+            return httpx.Response(200, json=_mock_models())
+        return httpx.Response(200, json={"ok": True})
+
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    result = _call(create_app(http_client=upstream), upstream)
+    assert result.status_code == 200
+    assert calls == ["/models", "/models", "/v1/chat/completions"]
+    asyncio.run(upstream.aclose())
+
+
 def test_gateway_blocks_when_available_ram_is_low(monkeypatch):
     monkeypatch.setattr(llamacpp_router, "available_ram_bytes", lambda: 2 * 1024**3)
     calls = []
     upstream = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: (calls.append(request.url.path), httpx.Response(200))[1])
     )
-    app = create_app(http_client=upstream)
+    app = create_app(http_client=upstream, lock_wait_timeout_seconds=0.05)
     result = _call(app, upstream)
     assert result.status_code == 503
     assert "RAM" in result.json()["error"]
