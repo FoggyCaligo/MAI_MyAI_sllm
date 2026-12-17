@@ -21,8 +21,27 @@ T = TypeVar("T")
 _ACTIVE_STATUSES = frozenset({"loaded", "loading", "sleeping"})
 
 
+RAM_WAIT_HEADER = "X-MAI-RAM-Wait"
+
+
+async def wait_for_gateway_ram(send: Callable[[], Awaitable[T]]) -> T:
+    """Retry only a gateway refusal issued before any upstream work."""
+    while True:
+        try:
+            return await send()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 503 or exc.response.headers.get(RAM_WAIT_HEADER) != "pending":
+                raise
+        # Outside the per-request timeout. Task cancellation still propagates.
+        await asyncio.sleep(1.0)
+
+
 class RouterModelTransitionError(RuntimeError):
     """Model transition was not confirmed; the target must not be invoked."""
+
+
+class InsufficientRamError(RouterModelTransitionError):
+    """Available RAM was measured and may recover after a short wait."""
 
 
 def available_ram_bytes() -> int | None:
@@ -142,10 +161,18 @@ class SingleResidentRouter:
         self._record_safety("ram_check", phase=event, available_mib=free_mib,
                             minimum_mib=self.min_available_ram_mib)
         if available < self.min_available_ram_mib * 1024 * 1024:
-            raise RouterModelTransitionError(
+            raise InsufficientRamError(
                 f"System available RAM below safe minimum: available_mib={free_mib} "
                 f"required_mib={self.min_available_ram_mib}"
             )
+
+    async def _wait_for_ram(self, *, event: str) -> None:
+        while True:
+            try:
+                self._check_available_ram(event=event)
+                return
+            except InsufficientRamError:
+                await asyncio.sleep(self.poll_interval_seconds)
 
     async def _sample_during_inference(self) -> None:
         while True:
@@ -230,11 +257,15 @@ class SingleResidentRouter:
 
     async def _confirm_load(self, client: httpx.AsyncClient, model: str) -> None:
         """Explicitly load model and observe readiness before chat; no implicit autoload race."""
-        try:
+        async def send_load() -> httpx.Response:
             response = await client.post(
-                self.host + "/models/load", json={"model": model}, timeout=15.0
+                self.host + "/models/load", json={"model": model}, timeout=15.0,
+                headers={RAM_WAIT_HEADER: "client"},
             )
-            response.raise_for_status()
+            return response.raise_for_status()
+
+        try:
+            response = await wait_for_gateway_ram(send_load)
             result = response.json()
         except httpx.HTTPStatusError as exc:
             raise RouterModelTransitionError(
@@ -311,7 +342,6 @@ class SingleResidentRouter:
 
         The caller must hold _lock. No inference is required for readiness.
         """
-        self._check_available_ram(event="preload")
         statuses = await self._models(client)
         if model not in statuses:
             raise RouterModelTransitionError(f"Target model not registered in router: {model}")
@@ -326,6 +356,7 @@ class SingleResidentRouter:
         confirmed = await self._models(client)
         if any(name != model and state != "unloaded" for name, state in confirmed.items()):
             raise RouterModelTransitionError("Other model is not confirmed unloaded")
+        await self._wait_for_ram(event="preload")
         if confirmed.get(model) != "loaded":
             await self._verify_memory_budget(client, model)
             await self._confirm_load(client, model)
@@ -339,7 +370,7 @@ class SingleResidentRouter:
                       request: Callable[[httpx.AsyncClient], Awaitable[T]]) -> T:
         async with self._lock:
             await self._ensure_model_locked(model, client)
-            self._check_available_ram(event="before_inference")
+            await self._wait_for_ram(event="before_inference")
             # The sampler logs low RAM but does not assume cancelling the HTTP
             # request halts an already-running GPU kernel.
             sampler = asyncio.create_task(self._sample_during_inference()) if self.telemetry_path else None

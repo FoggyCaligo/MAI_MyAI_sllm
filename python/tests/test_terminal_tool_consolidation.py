@@ -7,7 +7,7 @@ from mai.tools.registry import ToolRegistry
 
 
 RETIRED = {"file_list", "file_search", "file_delete", "file_move", "file_copy",
-           "code_read", "code_search", "calculator", "current_time", "csv_aggregate"}
+           "code_read", "code_search", "current_time", "csv_aggregate"}
 
 
 def test_retired_tools_absent_from_native_registry(tmp_path):

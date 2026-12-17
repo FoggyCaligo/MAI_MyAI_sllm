@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall
-from .llamacpp_router import SingleResidentRouter, RouterModelTransitionError
+from .llamacpp_router import SingleResidentRouter, RouterModelTransitionError, wait_for_gateway_ram
 from .errors import ModelChatTimeoutError, ModelProtocolError, ModelRequestError
 from .stream_diagnostics import stream_completion
 
@@ -46,14 +46,14 @@ class LlamaCppAdapter:
             # Always stream from llama.cpp, even without an observer. Previously
             # request-detached jobs used a blocking non-streaming POST, leaving
             # no visibility into active GPU token generation until timeout.
-            return await stream_completion(
+            return await wait_for_gateway_ram(lambda: stream_completion(
                 client,
                 self.config.host.rstrip("/") + "/v1/chat/completions",
                 payload,
                 timeout_seconds=self.config.request_timeout_seconds,
                 on_timeout=request.on_timeout_diagnostic,
                 on_progress=request.on_stream_progress,
-            )
+            ))
         try:
             if self._client is None:
                 async with httpx.AsyncClient() as client:

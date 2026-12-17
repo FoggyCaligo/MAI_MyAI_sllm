@@ -18,10 +18,11 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from mai.llm.llamacpp_router import RouterModelTransitionError, SingleResidentRouter
+from mai.llm.llamacpp_router import RAM_WAIT_HEADER, InsufficientRamError, RouterModelTransitionError, SingleResidentRouter
 
 _LOG = logging.getLogger(__name__)
 _HOP_HEADERS = frozenset({
+    RAM_WAIT_HEADER.lower(),
     "connection", "keep-alive", "proxy-connection", "transfer-encoding",
     "upgrade", "te", "trailer", "proxy-authenticate", "proxy-authorization",
     "host", "content-length",
@@ -88,20 +89,6 @@ def create_app(*, upstream: str = "http://127.0.0.1:8081",
         guarded = serialized and route != "/models/unload"
         acquired = False
         acquired_at = None
-        if serialized:
-            wait_started = time.monotonic()
-            try:
-                await asyncio.wait_for(lock.acquire(), timeout=lock_wait_timeout_seconds)
-            except TimeoutError:
-                waited = time.monotonic() - wait_started
-                _LOG.error("Gateway model request lock timed out route=%s waited_seconds=%.3f", route, waited)
-                return JSONResponse(
-                    {"error": "Gateway model request lock wait timed out", "waited_seconds": round(waited, 3)},
-                    status_code=503,
-                )
-            acquired = True
-            acquired_at = time.monotonic()
-            _LOG.info("Gateway model request lock acquired route=%s wait_seconds=%.3f", route, acquired_at - wait_started)
         sampler = None
         upstream_response = None
         handed_off = False
@@ -117,7 +104,39 @@ def create_app(*, upstream: str = "http://127.0.0.1:8081",
                 if not isinstance(model, str) or not model:
                     # Strictly reject ambiguous, potentially auto-loading calls.
                     return JSONResponse({"error": "Specify a model ID for guarded requests"}, status_code=400)
-                guard._check_available_ram(event="before_request")
+
+            if serialized:
+                wait_started = time.monotonic()
+                while True:
+                    try:
+                        await asyncio.wait_for(lock.acquire(), timeout=lock_wait_timeout_seconds)
+                    except TimeoutError:
+                        waited = time.monotonic() - wait_started
+                        return JSONResponse(
+                            {"error": "Gateway model request lock wait timed out", "waited_seconds": round(waited, 3)},
+                            status_code=503,
+                        )
+                    acquired = True
+                    acquired_at = time.monotonic()
+                    if not guarded:
+                        break
+                    try:
+                        guard._check_available_ram(event="before_request")
+                        break
+                    except InsufficientRamError:
+                        # Unload requests must be able to free RAM while we wait.
+                        lock.release()
+                        acquired = False
+                        if request.headers.get(RAM_WAIT_HEADER) == "client":
+                            # MAI waits outside its HTTP and generation deadlines.
+                            return JSONResponse({"error": "Waiting for available RAM"},
+                                                status_code=503, headers={RAM_WAIT_HEADER: "pending"})
+                        await asyncio.sleep(guard.poll_interval_seconds)
+                        if await request.is_disconnected():
+                            return JSONResponse({"error": "Client disconnected"}, status_code=499)
+                _LOG.info("Gateway model request lock acquired route=%s wait_seconds=%.3f", route, acquired_at - wait_started)
+
+            if guarded:
                 states = await guard._models(client)
                 if model not in states:
                     return JSONResponse({"error": f"Unknown router model: {model}"}, status_code=404)

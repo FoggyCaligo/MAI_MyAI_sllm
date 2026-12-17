@@ -88,3 +88,12 @@ def test_model_catalog_keeps_fixed_context_size():
     assert "ctx-size = 65536" in result
     assert "fit = off" in result
     assert "parallel = 1" in result
+
+def test_router_waits_until_ram_reaches_minimum(monkeypatch):
+    import mai.llm.llamacpp_router as mod
+    samples = iter([4491, 6143, 6144])
+    monkeypatch.setattr(mod, "available_ram_bytes", lambda: next(samples) * 1024**2)
+    router = SingleResidentRouter("http://127.0.0.1:8080", min_available_ram_mib=6144,
+                                  poll_interval_seconds=0.001, load_timeout_seconds=0.0001)
+    asyncio.run(router._wait_for_ram(event="before_inference"))
+    assert list(samples) == []
