@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import httpx
 
+from .llamacpp_router import RAM_WAIT_HEADER
 from .reasoning_monitor import ReasoningMonitor
 from .errors import ModelProtocolError, ReasoningLoopDetected
 
@@ -164,6 +165,7 @@ async def stream_completion(
         async with asyncio.timeout(timeout_seconds):
             async with client.stream(
                 "POST", url, json=stream_payload, timeout=timeout_seconds,
+                headers={RAM_WAIT_HEADER: "client"},
             ) as response:
                 # HTTP errors can arrive as unread streams. Buffer only the
                 # error response so the adapter can report its status and body

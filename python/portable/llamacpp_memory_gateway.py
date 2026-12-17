@@ -18,10 +18,11 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from mai.llm.llamacpp_router import InsufficientRamError, RouterModelTransitionError, SingleResidentRouter
+from mai.llm.llamacpp_router import RAM_WAIT_HEADER, InsufficientRamError, RouterModelTransitionError, SingleResidentRouter
 
 _LOG = logging.getLogger(__name__)
 _HOP_HEADERS = frozenset({
+    RAM_WAIT_HEADER.lower(),
     "connection", "keep-alive", "proxy-connection", "transfer-encoding",
     "upgrade", "te", "trailer", "proxy-authenticate", "proxy-authorization",
     "host", "content-length",
@@ -106,10 +107,9 @@ def create_app(*, upstream: str = "http://127.0.0.1:8081",
 
             if serialized:
                 wait_started = time.monotonic()
-                deadline = wait_started + lock_wait_timeout_seconds
                 while True:
                     try:
-                        await asyncio.wait_for(lock.acquire(), timeout=deadline - time.monotonic())
+                        await asyncio.wait_for(lock.acquire(), timeout=lock_wait_timeout_seconds)
                     except TimeoutError:
                         waited = time.monotonic() - wait_started
                         return JSONResponse(
@@ -127,14 +127,13 @@ def create_app(*, upstream: str = "http://127.0.0.1:8081",
                         # Unload requests must be able to free RAM while we wait.
                         lock.release()
                         acquired = False
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise
-                        await asyncio.sleep(min(guard.poll_interval_seconds, remaining))
+                        if request.headers.get(RAM_WAIT_HEADER) == "client":
+                            # MAI waits outside its HTTP and generation deadlines.
+                            return JSONResponse({"error": "Waiting for available RAM"},
+                                                status_code=503, headers={RAM_WAIT_HEADER: "pending"})
+                        await asyncio.sleep(guard.poll_interval_seconds)
                         if await request.is_disconnected():
                             return JSONResponse({"error": "Client disconnected"}, status_code=499)
-                        if time.monotonic() >= deadline:
-                            raise
                 _LOG.info("Gateway model request lock acquired route=%s wait_seconds=%.3f", route, acquired_at - wait_started)
 
             if guarded:

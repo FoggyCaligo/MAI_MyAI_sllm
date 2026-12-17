@@ -66,7 +66,7 @@ def test_gateway_resumes_once_ram_recovers(monkeypatch):
         return httpx.Response(200, json={"ok": True})
 
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    result = _call(create_app(http_client=upstream), upstream)
+    result = _call(create_app(http_client=upstream, lock_wait_timeout_seconds=0.05), upstream)
     assert result.status_code == 200
     assert calls == ["/models", "/models", "/v1/chat/completions"]
     asyncio.run(upstream.aclose())
@@ -79,9 +79,17 @@ def test_gateway_blocks_when_available_ram_is_low(monkeypatch):
         transport=httpx.MockTransport(lambda request: (calls.append(request.url.path), httpx.Response(200))[1])
     )
     app = create_app(http_client=upstream, lock_wait_timeout_seconds=0.05)
-    result = _call(app, upstream)
-    assert result.status_code == 503
-    assert "RAM" in result.json()["error"]
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            task = asyncio.create_task(client.post("/v1/chat/completions", json={"model": "main"}))
+            await asyncio.sleep(0.3)
+            assert not task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+
+    asyncio.run(run())
     assert calls == []
     asyncio.run(upstream.aclose())
 
@@ -232,3 +240,30 @@ def test_gateway_lock_wait_is_bounded_without_forcing_active_stream_release(monk
             await upstream.aclose()
 
     asyncio.run(run())
+
+
+def test_mai_waits_outside_chat_timeout_and_forwards_only_once(monkeypatch):
+    from mai.llm.llamacpp import LlamaCppAdapter
+    from mai.llm.models import ChatRequest, ModelConfig
+
+    samples = iter([4491, 4491, 6144])
+    monkeypatch.setattr(llamacpp_router, "available_ram_bytes", lambda: next(samples) * 1024**2)
+    calls = []
+
+    def respond(request):
+        assert llamacpp_router.RAM_WAIT_HEADER not in request.headers
+        calls.append(request.url.path)
+        if request.url.path == "/models":
+            return httpx.Response(200, json=_mock_models())
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
+            app = create_app(http_client=upstream, lock_wait_timeout_seconds=0.05)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+                config = ModelConfig(model="main", host="http://gateway", request_timeout_seconds=0.2)
+                adapter = LlamaCppAdapter(config, client=client)
+                await adapter.chat(ChatRequest(messages=[{"role": "user", "content": "hello"}]))
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    assert calls == ["/models", "/models", "/v1/chat/completions"]
