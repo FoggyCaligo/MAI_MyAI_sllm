@@ -24,7 +24,7 @@ class FakeDDGS:
     def text(self, query, *, max_results, page, region, safesearch):
         assert query == "MAI project"
         assert max_results == 2
-        assert region == "kr-ko"
+        assert region == "wt-wt"
         assert safesearch == "moderate"
         type(self).pages.append(page)
         return [
@@ -72,7 +72,8 @@ class FakeHttpClient:
 
 def test_web_search_merges_three_compact_ranked_pages(monkeypatch):
     monkeypatch.setattr(web_module, "DDGS", FakeDDGS)
-    result = web_module.web_search("MAI project", max_results=6)
+    monkeypatch.delenv("MAI_WEB_SEARCH_REGION", raising=False)
+    result = web_module.web_search("MAI project", max_results=6, provider="ddgs")
 
     assert result["provider"] == "ddgs"
     assert result["provider_pages"] == 3
