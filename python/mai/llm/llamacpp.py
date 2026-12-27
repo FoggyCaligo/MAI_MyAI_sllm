@@ -8,7 +8,10 @@ from typing import Any
 
 import httpx
 
-from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall
+from .models import (
+    ChatRequest, ModelConfig, ModelTurn, NativeToolCall,
+    reasoning_state_from_wire, reasoning_state_to_wire, working_message,
+)
 from .llamacpp_router import SingleResidentRouter, RouterModelTransitionError, wait_for_gateway_ram
 from .errors import ModelChatTimeoutError, ModelProtocolError, ModelRequestError
 from .stream_diagnostics import stream_completion
@@ -24,9 +27,10 @@ class LlamaCppAdapter:
     async def chat(self, request: ChatRequest) -> ModelTurn:
         if request.options:
             raise ValueError("llama.cpp does not support unrecognized generation options")
+        source = {"provider": "llamacpp", "model": self.config.model}
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": _openai_messages(request.messages),
+            "messages": _openai_messages(request.messages, provider_state_source=source),
             "tools": [dict(tool) for tool in request.tools],
             "stream": False,
             "cache_prompt": True,  # in-memory KV prefix reuse; no cache files.
@@ -122,20 +126,42 @@ class LlamaCppAdapter:
             if not isinstance(args, dict):
                 raise ModelProtocolError("llama.cpp tool arguments must be an object")
             calls.append(NativeToolCall(name=name, arguments=args))
-        assistant: dict[str, Any] = {"role": "assistant", "content": content}
-        if thinking:
-            assistant["thinking"] = thinking
+        assistant: dict[str, Any] = {
+            "role": "assistant", "content": content, "_provider_state_source": source,
+        }
+        state = reasoning_state_from_wire(msg)
+        if state:
+            assistant["reasoning_state"] = state
         if calls:
             assistant["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                 for c in calls
             ]
+            call_ids: set[str] = set()
+            for raw, call in zip(raw_calls, assistant["tool_calls"], strict=True):
+                call_id = raw.get("id")
+                if call_id is None or call_id == "":
+                    # Local servers can omit IDs; the existing deterministic pairing remains.
+                    continue
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise ModelProtocolError("llama.cpp tool call ID must be nonempty text")
+                if call_id in call_ids:
+                    raise ModelProtocolError("duplicate llama.cpp tool call ID")
+                call_ids.add(call_id)
+                call["id"] = call_id
         return ModelTurn(content=content, thinking=thinking, tool_calls=tuple(calls), assistant_message=assistant)
 
 
-def _openai_message(message: Mapping[str, Any]) -> dict[str, Any]:
-    """Convert MAI tool-call argument objects to OpenAI JSON strings."""
-    result = dict(message)
+def _openai_message(
+    message: Mapping[str, Any], *, provider_state_source: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Serialize a MAI message, forwarding opaque state only to its original model."""
+    result = working_message(message)
+    message_source = result.pop("_provider_state_source", None)
+    state = result.pop("reasoning_state", None)
+    same_source = provider_state_source is not None and message_source == provider_state_source
+    if same_source and state is not None:
+        result.update(reasoning_state_to_wire(state))
     images = result.pop("images", None)
     if images:
         if result.get("role") != "user" or not isinstance(images, (list, tuple)):
@@ -174,18 +200,31 @@ def _openai_message(message: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
             raise ModelProtocolError("outgoing tool-call arguments must be an object")
         function["arguments"] = json.dumps(arguments, ensure_ascii=False)
-        normalized.append({"type": "function", "function": function})
+        normalized_call: dict[str, Any] = {"type": "function", "function": function}
+        if same_source:
+            call_id = call.get("id")
+            if call_id is not None:
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise ModelProtocolError("outgoing provider tool call ID must be nonempty text")
+                normalized_call["id"] = call_id
+            elif provider_state_source["provider"] == "openrouter":
+                raise ModelProtocolError("outgoing provider tool call is missing its ID")
+        normalized.append(normalized_call)
     result["tool_calls"] = normalized
     return result
 
  
-def _openai_messages(messages: Any) -> list[dict[str, Any]]:
+def _openai_messages(
+    messages: Any, *, provider_state_source: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Pair Ollama-style tool result messages with stable OpenAI tool_call_id values."""
     out: list[dict[str, Any]] = []
     pending: list[tuple[str, str]] = []
     for turn_index, original in enumerate(messages):
-        message = dict(original)
-        if message.get("role") == "tool":
+        if original.get("role") == "tool":
+            message = working_message(original)
+            message.pop("reasoning_state", None)
+            message.pop("_provider_state_source", None)
             tool_name = message.pop("tool_name", None)
             if not pending:
                 raise ModelProtocolError("tool result without preceding assistant tool call")
@@ -195,11 +234,14 @@ def _openai_messages(messages: Any) -> list[dict[str, Any]]:
             message["tool_call_id"] = call_id
             out.append(message)
             continue
-        normalized = _openai_message(message)
-        normalized.pop("thinking", None)
+        normalized = _openai_message(original, provider_state_source=provider_state_source)
         if normalized.get("tool_calls"):
+            batch_ids: set[str] = set()
             for index, tool_call in enumerate(normalized["tool_calls"]):
-                call_id = f"call_{turn_index}_{index}"
+                call_id = tool_call.get("id", f"call_{turn_index}_{index}")
+                if call_id in batch_ids:
+                    raise ModelProtocolError("duplicate outgoing tool call ID")
+                batch_ids.add(call_id)
                 tool_call["id"] = call_id
                 pending.append((tool_call["function"]["name"], call_id))
         out.append(normalized)

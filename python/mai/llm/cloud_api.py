@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall
+from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall, reasoning_state_from_wire
 from .errors import ModelChatTimeoutError, ModelProtocolError, ModelRequestError
 from .llamacpp import _openai_messages
 
@@ -78,7 +78,11 @@ class CloudAPIAdapter:
     def _openai_payload(self, request: ChatRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": _openai_messages(request.messages),
+            "messages": _openai_messages(
+                request.messages,
+                provider_state_source={"provider": self.provider, "model": self.config.model}
+                if self.provider == "openrouter" else None,
+            ),
             "stream": False,
         }
         if request.tools:
@@ -183,6 +187,7 @@ class CloudAPIAdapter:
         if not isinstance(content, str):
             raise ModelProtocolError("Cloud response content must be text")
         calls: list[NativeToolCall] = []
+        provider_call_ids: list[str] = []
         for raw in msg.get("tool_calls") or []:
             if raw.get("type") != "function":
                 raise ModelProtocolError("Unsupported cloud tool call type")
@@ -195,15 +200,49 @@ class CloudAPIAdapter:
             if not isinstance(args, dict):
                 raise ModelProtocolError("Cloud tool arguments must be an object")
             calls.append(NativeToolCall(name=fn["name"], arguments=args))
+            if self.provider == "openrouter":
+                call_id = raw.get("id")
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise ModelProtocolError("OpenRouter tool call is missing its ID")
+                if call_id in provider_call_ids:
+                    raise ModelProtocolError("duplicate OpenRouter tool call ID")
+                provider_call_ids.append(call_id)
         if request.response_format is not None and not content.strip():
             raise ModelProtocolError("Cloud structured response is empty")
-        # Reasoning is never persisted as a fabricated response.
         normalized: dict[str, Any] = {"role": "assistant", "content": content}
+        thinking = ""
+        if self.provider == "openrouter":
+            normalized["_provider_state_source"] = {"provider": self.provider, "model": self.config.model}
+            state = reasoning_state_from_wire(msg)
+            if state:
+                normalized["reasoning_state"] = state
+            # Log only a provider-supplied text representation, never opaque data.
+            raw_thinking = msg.get("reasoning")
+            if raw_thinking is not None:
+                if not isinstance(raw_thinking, str):
+                    raise ModelProtocolError("OpenRouter reasoning must be text")
+                thinking = raw_thinking
+            else:
+                text_parts = []
+                for part in state:
+                    if part["format"] == "reasoning_content":
+                        text_parts.append(part["data"])
+                    elif part["format"] == "reasoning_details":
+                        for item in part["data"]:
+                            kind = item.get("type")
+                            if kind == "reasoning.text" and isinstance(item.get("text"), str):
+                                text_parts.append(item["text"])
+                            elif kind == "reasoning.summary" and isinstance(item.get("summary"), str):
+                                text_parts.append(item["summary"])
+                thinking = "\n".join(text_parts)
         if calls:
             normalized["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}} for c in calls
             ]
-        return ModelTurn(content=content, thinking="", tool_calls=tuple(calls), assistant_message=normalized)
+            if self.provider == "openrouter":
+                for call, call_id in zip(normalized["tool_calls"], provider_call_ids, strict=True):
+                    call["id"] = call_id
+        return ModelTurn(content=content, thinking=thinking, tool_calls=tuple(calls), assistant_message=normalized)
 
     def _anthropic_turn(self, data: dict[str, Any], request: ChatRequest) -> ModelTurn:
         if data.get("stop_reason") == "max_tokens":

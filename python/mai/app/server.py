@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..agent import AgentRunFailure
+from ..llm.cloud_api import configured_models
 from ..remote.session import AgentResponse, RemoteExecutionError, remote_sessions
 from .access import AccessDeniedError, AccessPolicy, AccessPrincipal, AccessRole
 from .login_rate_limit import LoginRateLimiter
@@ -527,7 +528,7 @@ async def select_model(
     except Exception as exc:
         logger.exception("model selection failed model=%s", request.model)
         raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
-    return {"model": model, "status": "selected" if ":" in model else "loaded"}
+    return {"model": model, "status": "selected" if model in configured_models() else "loaded"}
 
 
 @app.get("/download/{token}")

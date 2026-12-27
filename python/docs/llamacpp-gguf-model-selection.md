@@ -49,6 +49,21 @@ LLAMACPP_REASONING_PRESERVE: false
 - reasoning preserve를 비활성화해도 **현재 턴의 Think 생성은 별도로 유지될 수 있다**. 또한 `think=False`인 Verifier/기억 추출에서 이전의 `reasoning_effort=none` 강제값이 제거되므로 모델 기본 reasoning이 작동할 수 있다. 실제 동작은 모델/템플릿으로 검증해야 한다.
 - 설정은 Portable 런처에만 적용되므로 바이너리 버전을 올려도 YAML 설정이 유지된다. 새 llama.cpp 버전에서 지원하지 않는 플래그라면 시작 실패를 그대로 보고하며 옵션을 무시하거나 암묵적으로 이전 설정으로 되돌리지 않는다.
 
+### 에이전트 실행 중 추론 문맥 전달
+
+- llama.cpp의 `reasoning_content`와 공급자가 반환한 `reasoning_details`는
+  단일 내부 `reasoning_state` 배열로 관리한다. 공급자가 두 형식을 모두
+  제공하면 서로 다른 형식으로 각각 보존하고, 없는 데이터는 생성하지 않는다.
+- JSON 응답과 완료된 SSE에서 받은 구조화 배열의 객체 및 수신 순서를 그대로
+  보존한다. 미완성 스트림은 정상 추론 상태로 전달하지 않는다.
+- `thinking`은 감사 로그, UI, 실시간 진단 전용이며 작업 메시지 이력에
+  누적하지 않는다. 공급자와 모델 ID가 일치할 때에만 상태를 원래 API 필드로
+  복원하고 원본 도구 호출 ID를 유지한다. 로컬 서버가 ID를 생략한 경우에는
+  기존 규칙으로 호출과 결과를 연결한다.
+- 완료·실패 결과, 별도 답변 검증 요청 및 새 작업의 과거 대화에서 상태를
+  제거한다. 전체 이력을 템플릿에 삽입하는 서버 설정인
+  `LLAMACPP_REASONING_PRESERVE`의 기본값은 변경하지 않는다.
+
 ## 응답 생성 상한
 
 `settings.yaml`의 `MODEL_MAX_OUTPUT_TOKENS: 32768` 설정은 llama.cpp 채팅 요청의 `max_tokens`에 적용된다. 새 llama.cpp 바이너리로 교체해도 MAI 요청에서 값을 읽어 전달한다. 실행 환경의 `.env`와 환경변수가 지정한 값이 YAML보다 우선한다.

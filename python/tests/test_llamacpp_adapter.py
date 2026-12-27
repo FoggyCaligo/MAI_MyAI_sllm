@@ -151,3 +151,58 @@ def test_llamacpp_rejects_output_truncated_before_answer_or_tool_completion():
 def test_llamacpp_typed_output_token_limit_rejects_invalid_values(invalid):
     with pytest.raises(ValueError, match="max_output_tokens"):
         ModelConfig(model="local", max_output_tokens=invalid)
+
+
+def test_local_native_reasoning_content_and_optional_structured_state():
+    import json
+
+    requests = []
+
+    def responder(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            message = {"role": "assistant", "content": "", "reasoning_content": "local thought",
+                       "tool_calls": [{"type": "function", "function": {
+                           "name": "calculator", "arguments": "{}"}}]}
+        elif len(requests) == 2:
+            history = body["messages"]
+            assert history[1]["reasoning_content"] == "local thought"
+            assert "reasoning_details" not in history[1]
+            assert history[1]["tool_calls"][0]["id"] == history[2]["tool_call_id"] == "call_1_0"
+            message = {"role": "assistant", "content": "answer", "reasoning_details": [
+                {"type": "reasoning.encrypted", "data": "opaque-fixture"}]}
+        else:
+            assert body["messages"][3]["reasoning_details"] == [
+                {"type": "reasoning.encrypted", "data": "opaque-fixture"}]
+            message = {"role": "assistant", "content": "done"}
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:
+            adapter = LlamaCppAdapter(ModelConfig(model="local", host="http://test"), client=client)
+            history = [{"role": "user", "content": "calculate"}]
+            first = await adapter.chat(ChatRequest(messages=history))
+            assert first.reasoning_state == [{"format": "reasoning_content", "data": "local thought"}]
+            assert first.thinking == "local thought"
+            history += [first.assistant_message, {"role": "tool",
+                        "tool_name": "calculator", "content": "result"}]
+            second = await adapter.chat(ChatRequest(messages=history))
+            assert second.reasoning_state == [{"format": "reasoning_details", "data": [{"type": "reasoning.encrypted", "data": "opaque-fixture"}]}]
+            history += [second.assistant_message, {"role": "user", "content": "continue"}]
+            assert (await adapter.chat(ChatRequest(messages=history))).content == "done"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("details", [{}, "text", [None]])
+def test_local_json_rejects_invalid_reasoning_details(details):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"choices": [{"message": {
+                "role": "assistant", "content": "ok", "reasoning_details": details,
+            }}]}))) as client:
+            adapter = LlamaCppAdapter(ModelConfig(model="local", host="http://test"), client=client)
+            await adapter.chat(ChatRequest(messages=[]))
+    with pytest.raises(ModelProtocolError, match="reasoning_details"):
+        asyncio.run(run())

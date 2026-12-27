@@ -95,6 +95,7 @@ class ChatJobStore:
     def complete(self, job_id: str, response: dict[str, Any]) -> None:
         job = self._require(job_id)
         job.status = "completed"
+        job.thinking = None
         job.response = response
         job.error = None
         job.updated_at = time.time()
@@ -102,6 +103,7 @@ class ChatJobStore:
     def fail(self, job_id: str, *, error: str, response: dict[str, Any]) -> None:
         job = self._require(job_id)
         job.status = "failed"
+        job.thinking = None
         job.error = error
         job.response = response
         job.updated_at = time.time()
@@ -122,6 +124,7 @@ class ChatJobStore:
             await asyncio.gather(task, return_exceptions=True)
 
         job.status = "cancelled"
+        job.thinking = None
         job.response = {"detail": "chat job cancelled by user"}
         job.error = None
         job.updated_at = time.time()

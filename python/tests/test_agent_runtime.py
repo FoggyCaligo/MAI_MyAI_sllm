@@ -39,11 +39,14 @@ class FakeAdapter:
         return self.turns.pop(0)
 
 
-def assistant_turn(*, content="", thinking="", calls=()):
+def assistant_turn(*, content="", thinking="", calls=(), reasoning_state=None):
     tool_calls = tuple(calls)
     message = {"role": "assistant", "content": content}
     if thinking:
-        message["thinking"] = thinking
+        message["thinking"] = thinking  # legacy diagnostic field must be removed by the run boundary
+    if reasoning_state is not None:
+        message["reasoning_state"] = reasoning_state
+        message["_provider_state_source"] = {"provider": "llamacpp", "model": "fixture"}
     if tool_calls:
         message["tool_calls"] = [
             {
@@ -309,10 +312,10 @@ def test_native_tool_call_arguments_are_not_duplicated_in_tool_result() -> None:
         "text": "unique-argument",
     }
     assert "unique-argument" not in tool_results[0]["content"]
-    assert "check the tool" in assistant_calls[0]["thinking"]
+    assert "thinking" not in assistant_calls[0]
 
 
-def test_tool_round_preserves_original_assistant_message_unchanged():
+def test_tool_round_preserves_original_assistant_message_except_diagnostics():
     registry = ToolRegistry()
     registry.add(name="echo", description="Echo", input_model=EchoInput,
                  handler=lambda text: {"echo": text})
@@ -330,7 +333,8 @@ def test_tool_round_preserves_original_assistant_message_unchanged():
     result = run(AgentRuntime(adapter, registry).run_user_message("echo observed"))
     assert result.content == "done"
     history = adapter.requests[2].messages
-    assert original.assistant_message in history
+    assert {k: v for k, v in original.assistant_message.items() if k != "thinking"} in history
+    assert all("thinking" not in m for m in history)
     assert {"role": "tool", "tool_name": "echo", "content": '{"echo":"observed"}'} in history
 
 
@@ -360,8 +364,8 @@ def test_tool_manual_returns_status_only_and_guidance_is_separate_system_context
                for m in request.messages)
     assert all("SCOPED_TOOL_GUIDANCE" not in m["content"]
                for m in request.messages if m.get("role") == "tool")
-    assert any(m.get("role") == "assistant" and m.get("thinking") == "THINKING_ON_ACTIVATION"
-               for m in request.messages)
+    assert all("thinking" not in m for m in request.messages)
+    assert "THINKING_ON_ACTIVATION" not in str(request.messages)
 
 
 def test_verifier_receives_tool_arguments_in_original_execution_order() -> None:
@@ -476,3 +480,76 @@ def test_recovery_preserves_completed_tool_outcome_without_reexecuting():
     messages = adapter.requests[-1].messages
     assert any(m.get("role") == "tool" and '"echo":"once"' in m.get("content", "") for m in messages)
     assert any("[REASONING_LOOP_DETECTED]" in m.get("content", "") for m in messages)
+
+
+def test_reasoning_state_is_run_scoped_and_thinking_is_diagnostic_only():
+    registry = ToolRegistry()
+    registry.add(name="echo", description="Echo", input_model=EchoInput,
+                 handler=lambda text: {"echo": text})
+    state = [{"format": "reasoning_details", "data": [
+        {"type": "reasoning.encrypted", "data": "fixture-opaque"}]}]
+    final_state = [{"format": "reasoning_content", "data": "final-state"}]
+    adapter = FakeAdapter([
+        activate("echo"),
+        assistant_turn(thinking="diagnostic-only", reasoning_state=state,
+                       calls=(NativeToolCall("echo", {"text": "observed"}),)),
+        assistant_turn(content="done", thinking="final-diagnostic", reasoning_state=final_state),
+    ])
+    prior = [{"role": "assistant", "content": "earlier",
+              "thinking": "earlier-diagnostic", "reasoning_content": "earlier-text",
+              "reasoning_details": [{"type": "reasoning.text", "text": "earlier-details"}],
+              "reasoning_state": final_state,
+              "_provider_state_source": {"provider": "llamacpp", "model": "fixture"}}]
+    observed = []
+    result = run(AgentRuntime(adapter, registry).run_user_message(
+        "echo", prior_messages=prior,
+        on_model_turn=lambda n, turn: observed.append((n, turn.thinking)),
+    ))
+    assert observed == [(1, ""), (2, "diagnostic-only"), (3, "final-diagnostic")]
+    assert all("thinking" not in message for request in adapter.requests for message in request.messages)
+    assert all("reasoning_state" not in message for message in adapter.requests[0].messages)
+    assert any(message.get("reasoning_state") == state for message in adapter.requests[2].messages)
+    assert all("earlier-diagnostic" not in str(request.messages) for request in adapter.requests)
+    assert all(not {"thinking", "reasoning_state", "reasoning_content", "reasoning_details",
+                    "_provider_state_source"} & message.keys() for message in result.messages)
+    assert result.final_turn.reasoning_state is None
+    assert result.final_turn.thinking == ""
+
+
+def test_failed_run_does_not_retain_working_reasoning_state():
+    registry = ToolRegistry()
+    registry.add(name="echo", description="Echo", input_model=EchoInput,
+                 handler=lambda text: text)
+    adapter = FakeAdapter([
+        activate("echo"),
+        assistant_turn(thinking="diagnostic-only", reasoning_state=[
+            {"format": "reasoning_content", "data": "run-state"}],
+            calls=(NativeToolCall("echo", {"text": "test"}),)),
+    ])
+    with pytest.raises(AgentRunFailure) as caught:
+        run(AgentRuntime(adapter, registry).run_user_message("echo"))
+    assert all("reasoning_state" not in message and "thinking" not in message
+               and "_provider_state_source" not in message
+               for message in caught.value.context.messages)
+    assert any("reasoning_state" in message for message in adapter.requests[-1].messages)
+
+
+def test_separate_verifier_receives_no_run_reasoning_state():
+    from mai.agent.loop import AgentLoop
+    from mai.agent.verification import FinalVerificationResult
+
+    class IndependentVerifier:
+        async def verify(self, *, candidate, messages, **kwargs):
+            assert candidate == "done"
+            assert all(not {"reasoning_state", "thinking", "_provider_state_source"} & message.keys()
+                       for message in messages)
+            return FinalVerificationResult(ok=True)
+
+    adapter = FakeAdapter([assistant_turn(
+        content="done", thinking="log only",
+        reasoning_state=[{"format": "reasoning_content", "data": "same-model state"}],
+    )])
+    result = run(AgentLoop(adapter, ToolRegistry(), final_verifier=IndependentVerifier()).run([
+        {"role": "user", "content": "question"},
+    ]))
+    assert result.content == "done"

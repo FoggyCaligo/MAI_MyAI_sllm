@@ -31,6 +31,7 @@ class PartialCompletion:
     saw_done: bool = False
     chunks: int = 0
     reasoning_diagnostics: dict[str, Any] | None = None
+    reasoning_details: list[dict[str, Any]] | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -77,6 +78,13 @@ class PartialCompletion:
                 if not isinstance(part, str):
                     raise ModelProtocolError(f"llama.cpp streaming {source} must be text")
                 target.append(part)
+        details = delta.get("reasoning_details")
+        if details is not None:
+            if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
+                raise ModelProtocolError("llama.cpp streaming reasoning_details must be an array of objects")
+            if self.reasoning_details is None:
+                self.reasoning_details = []
+            self.reasoning_details.extend(details)
         calls = delta.get("tool_calls", [])
         if not isinstance(calls, list):
             raise ModelProtocolError("llama.cpp streaming tool_calls must be a list")
@@ -129,17 +137,15 @@ class PartialCompletion:
             }}
             for _, fragments in sorted(self.tool_fragments.items())
         ]
-        return {
-            "choices": [{
-                "finish_reason": self.finish_reason,
-                "message": {
-                    "role": "assistant",
-                    "reasoning_content": "".join(self.thinking_parts),
-                    "content": "".join(self.content_parts),
-                    "tool_calls": calls,
-                },
-            }],
+        message = {
+            "role": "assistant",
+            "reasoning_content": "".join(self.thinking_parts),
+            "content": "".join(self.content_parts),
+            "tool_calls": calls,
         }
+        if self.reasoning_details is not None:
+            message["reasoning_details"] = self.reasoning_details
+        return {"choices": [{"finish_reason": self.finish_reason, "message": message}]}
 
 
 async def stream_completion(

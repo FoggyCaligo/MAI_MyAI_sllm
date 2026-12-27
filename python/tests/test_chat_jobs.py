@@ -297,3 +297,23 @@ def test_replacement_does_not_cancel_other_account() -> None:
         assert store.snapshot_for(job_id=b.job_id, auth_user_id="other")["status"] == "running"
 
     run(scenario())
+
+
+def test_terminal_jobs_clear_live_thinking_preview():
+    async def exercise():
+        for terminal in ("completed", "failed", "cancelled"):
+            store = ChatJobStore()
+            job = store.create(auth_user_id="owner")
+            store.mark_running(job.job_id)
+            store.update_model_progress(job.job_id, thinking="live only", model_round=1)
+            assert store.snapshot_for(job_id=job.job_id, auth_user_id="owner")["thinking"] == "live only"
+            if terminal == "completed":
+                store.complete(job.job_id, {"answer": "ok"})
+            elif terminal == "failed":
+                store.fail(job.job_id, error="fixture", response={"detail": "fixture"})
+            else:
+                await store.cancel_for(job_id=job.job_id, auth_user_id="owner")
+            snapshot = store.snapshot_for(job_id=job.job_id, auth_user_id="owner")
+            assert snapshot["status"] == terminal
+            assert snapshot["thinking"] is None
+    asyncio.run(exercise())
