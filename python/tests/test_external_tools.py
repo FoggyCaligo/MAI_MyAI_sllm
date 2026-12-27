@@ -24,7 +24,7 @@ class FakeDDGS:
     def text(self, query, *, max_results, page, region, safesearch):
         assert query == "MAI project"
         assert max_results == 2
-        assert region == "kr-ko"
+        assert region == "wt-wt"
         assert safesearch == "moderate"
         type(self).pages.append(page)
         return [
@@ -72,7 +72,8 @@ class FakeHttpClient:
 
 def test_web_search_merges_three_compact_ranked_pages(monkeypatch):
     monkeypatch.setattr(web_module, "DDGS", FakeDDGS)
-    result = web_module.web_search("MAI project", max_results=6)
+    monkeypatch.delenv("MAI_WEB_SEARCH_REGION", raising=False)
+    result = web_module.web_search("MAI project", max_results=6, provider="ddgs")
 
     assert result["provider"] == "ddgs"
     assert result["provider_pages"] == 3
@@ -184,3 +185,25 @@ def test_web_fetch_user_agent_identifies_project_not_individual(monkeypatch):
         "MAI/0.1 (https://github.com/FoggyCaligo/MAI_MyAI_sllm) httpx"
     )
 
+
+
+def test_web_fetch_user_agent_is_sent_on_every_validated_redirect(monkeypatch):
+    import httpx
+
+    observed = []
+    validated = []
+    def validate(url):
+        validated.append(url)
+        return url
+    def respond(request):
+        observed.append((str(request.url), request.headers["User-Agent"]))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "https://example.org/final"})
+        return httpx.Response(200, headers={"Content-Type": "text/plain"}, text="ok")
+    client = httpx.Client
+    monkeypatch.setattr(web_module, "_validate_public_url", validate)
+    monkeypatch.setattr(web_module.httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    result = web_module.web_fetch("https://example.com/start")
+    assert result["final_url"] == "https://example.org/final"
+    assert validated == ["https://example.com/start", "https://example.org/final"]
+    assert observed == [(url, web_module.WEB_FETCH_USER_AGENT) for url in validated]

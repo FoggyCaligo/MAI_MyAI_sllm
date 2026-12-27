@@ -97,6 +97,7 @@ class ToolResultStore:
                 "provider": payload.get("provider"),
                 "region": payload.get("region"),
                 "chromium_error": payload.get("chromium_error"),
+                "provider_attempts": payload.get("provider_attempts"),
                 "fallback_backend": payload.get("fallback_backend"),
                 "fallback_pages": payload.get("fallback_pages"),
                 "provider_pages": payload.get("provider_pages"),
