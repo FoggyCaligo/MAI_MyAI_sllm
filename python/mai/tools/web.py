@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 from ddgs import DDGS
-from ddgs.exceptions import TimeoutException
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .registry import ToolRegistry
@@ -25,6 +25,7 @@ from .registry import ToolRegistry
 _LOG = logging.getLogger("uvicorn.error")
 
 WEB_SEARCH_PAGE_COUNT = 3
+WEB_SEARCH_DEFAULT_REGION = "wt-wt"
 WEB_SEARCH_DEFAULT_RESULTS = 10
 WEB_SEARCH_MAX_RESULTS = 15
 WEB_SEARCH_SNIPPET_CHARS = 160
@@ -38,7 +39,8 @@ class WebSearchError(RuntimeError):
 
     def __init__(
         self, *, query: str, page: int | None, completed_pages: int,
-        original: Exception,
+        original: Exception, region: str = WEB_SEARCH_DEFAULT_REGION,
+        chromium_error: str | None = None,
     ) -> None:
         self.query = query
         self.provider = "ddgs"
@@ -46,11 +48,32 @@ class WebSearchError(RuntimeError):
         self.completed_pages = completed_pages
         self.cause_type = type(original).__name__
         self.cause_message = str(original)
+        self.region = region
+        self.chromium_error = chromium_error
+        self.result = {
+            "status": "provider_error",
+            "provider": self.provider,
+            "region": region,
+            "page": page,
+            "completed_pages": completed_pages,
+            "failure_kind": _search_failure_kind(original),
+            "cause_type": self.cause_type,
+            "cause_message": self.cause_message,
+            "chromium_error": chromium_error,
+        }
         super().__init__(
-            f"web search failed: provider={self.provider} page={page} "
+            f"web search failed: provider={self.provider} region={region} page={page} "
             f"completed_pages={completed_pages} cause_type={self.cause_type} "
-            f"cause={self.cause_message!r} query={query!r}"
+            f"cause={self.cause_message!r} chromium_error={chromium_error!r} query={query!r}"
         )
+
+
+class SearchProviderProtocolError(RuntimeError):
+    """The response could not establish either results or a genuine empty result."""
+
+
+class SearchProviderBlockedError(RuntimeError):
+    """The search provider explicitly refused browser access."""
 
 
 class WebFetchError(RuntimeError):
@@ -97,6 +120,37 @@ def _is_search_timeout(exc: BaseException) -> bool:
     return False
 
 
+def _search_failure_kind(exc: Exception) -> str:
+    """Use exception types, not ambiguous provider message text."""
+    if _is_search_timeout(exc):
+        return "timeout"
+    if isinstance(exc, RatelimitException):
+        return "rate_limited"
+    if isinstance(exc, SearchProviderBlockedError):
+        return "access_blocked"
+    if isinstance(exc, SearchProviderProtocolError):
+        return "invalid_response"
+    if isinstance(exc, (ConnectionError, httpx.NetworkError)):
+        return "connection_error"
+    if isinstance(exc, DDGSException):
+        # DDGS conflates genuine empty results with upstream failures.
+        return "unconfirmed_provider_failure"
+    return "provider_failure"
+
+
+def _check_google_search_response(url: str, status: int | None) -> None:
+    """Detect an explicit challenge endpoint/status, not page-language keywords."""
+    target = urlsplit(url)
+    if target.hostname in {"google.com", "www.google.com"} and target.path.split("/")[1:2] == ["sorry"]:
+        raise SearchProviderBlockedError("Google returned its challenge endpoint")
+    if status is None:
+        raise SearchProviderProtocolError("Chromium search navigation returned no HTTP response")
+    if status in {403, 429}:
+        raise SearchProviderBlockedError(f"Google search HTTP {status}")
+    if status >= 400:
+        raise SearchProviderProtocolError(f"Google search HTTP {status}")
+
+
 def _chromium_search(query: str, max_results: int) -> dict[str, object]:
     """Independent Python Chromium search; no Rust binary or external account."""
     from playwright.sync_api import sync_playwright
@@ -119,8 +173,9 @@ def _chromium_search(query: str, max_results: int) -> dict[str, object]:
                     route.continue_()
             context.route("**/*", authorize)
             page = context.new_page()
-            page.goto("https://www.google.com/search?" + urlencode({"q": query, "hl": "ko"}),
-                      wait_until="domcontentloaded", timeout=30000)
+            response = page.goto("https://www.google.com/search?" + urlencode({"q": query, "hl": "ko"}),
+                                 wait_until="domcontentloaded", timeout=30000)
+            _check_google_search_response(page.url, response.status if response else None)
             page.locator("a:has(h3)").first.wait_for(timeout=12000)
             for item in page.locator("a:has(h3)").evaluate_all(
                 "(nodes) => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
@@ -134,7 +189,7 @@ def _chromium_search(query: str, max_results: int) -> dict[str, object]:
                 if len(results) >= max_results:
                     break
             if not results:
-                raise RuntimeError("Chromium returned no recognizable search results")
+                raise SearchProviderProtocolError("Chromium returned no recognizable search results")
         finally:
             browser.close()
     return {"query": query, "provider": "playwright_chromium", "results": results,
@@ -149,6 +204,9 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
     if not 1 <= max_results <= WEB_SEARCH_MAX_RESULTS:
         raise ValueError(f"max_results must be between 1 and {WEB_SEARCH_MAX_RESULTS}")
 
+    region = os.getenv("MAI_WEB_SEARCH_REGION", WEB_SEARCH_DEFAULT_REGION).strip()
+    if not region:
+        raise ValueError("MAI_WEB_SEARCH_REGION must be non-empty")
     browser_error = None
     if os.getenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1") != "0":
         try:
@@ -173,7 +231,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
                         clean_query,
                         max_results=results_per_page,
                         page=page,
-                        region="kr-ko",
+                        region=region,
                         safesearch="moderate",
                     ))
                 except Exception as initial_exc:
@@ -190,7 +248,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
                         clean_query,
                         max_results=results_per_page,
                         page=page,
-                        region="kr-ko",
+                        region=region,
                         safesearch="moderate",
                         backend="google",
                     ))
@@ -207,11 +265,13 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
                         page, completed_pages, len(merged),
                     )
                     break
+                usable_records = 0
                 for raw in raw_results:
                     url_value = raw.get("href") or raw.get("url")
                     if not isinstance(url_value, str) or not url_value.strip():
                         continue
                     url = url_value.strip()
+                    usable_records += 1
                     if url in seen_urls:
                         continue
                     seen_urls.add(url)
@@ -223,6 +283,8 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
                             max_chars=WEB_SEARCH_SNIPPET_CHARS,
                         ),
                     })
+                if not usable_records:
+                    raise SearchProviderProtocolError("Provider returned non-empty records without usable URLs")
                 completed_pages = page
                 _LOG.info(
                     "MAI web_search page completed provider=ddgs page=%d total_pages=%d unique_results=%d",
@@ -234,7 +296,8 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
             page, completed_pages, clean_query,
         )
         raise WebSearchError(
-            query=clean_query, page=page, completed_pages=completed_pages, original=RuntimeError(f"Chromium: {browser_error}; ddgs: {exc}") if browser_error else exc,
+            query=clean_query, page=page, completed_pages=completed_pages,
+            original=exc, region=region, chromium_error=browser_error,
         ) from exc
 
     results = [
@@ -244,6 +307,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
     return {
         "query": clean_query,
         "provider": "ddgs",
+        "region": region,
         "chromium_error": browser_error,
         "provider_pages": completed_pages,
         "fallback_backend": "google" if fallback_pages else None,
