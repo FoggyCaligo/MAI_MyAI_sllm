@@ -603,9 +603,9 @@
       });
       const data=await res.json();
       if(!res.ok)throw new Error(data.detail||'Model switch failed');
-      if(data.model!==requested||data.status!=='loaded')throw new Error('Invalid model switch response');
+      if(data.model!==requested||!['loaded','selected'].includes(data.status))throw new Error('Invalid model switch response');
       loadedModel=requested;
-      $uploadStatus.textContent='Model loaded';
+      $uploadStatus.textContent=data.status==='loaded'?'Model loaded':'Model selected';
     }catch(err){
       $model.value=previous;
       $uploadStatus.classList.add('failed');
