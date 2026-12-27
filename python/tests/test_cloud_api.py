@@ -64,3 +64,118 @@ def test_invalid_cloud_args_are_rejected():
         adapter._openai_turn({"choices": [{"message": {
             "content": "", "tool_calls": [{"type": "function", "function": {
                 "name": "x", "arguments": "{invalid"}}]}}]}, ChatRequest(messages=()))
+
+
+def test_openrouter_reasoning_and_provider_ids_roundtrip(monkeypatch):
+    import asyncio
+    import httpx
+
+    first_details = [
+        {"type": "reasoning.text", "text": "public test fixture", "index": 0,
+         "id": "reason-1", "signature": "fixture-signature", "format": "provider-format"},
+        {"type": "reasoning.encrypted", "data": "opaque-fixture", "index": 1,
+         "id": "reason-2", "extra": {"future_field": [1, 2]}},
+    ]
+    second_details = [{"type": "reasoning.summary", "summary": "fixture", "index": 0}]
+    calls = [
+        {"type": "function", "id": "provider-call-A", "function": {
+            "name": "calculator", "arguments": '{"expression":"1+1"}'}},
+        {"type": "function", "id": "provider-call-B", "function": {
+            "name": "calculator", "arguments": '{"expression":"2+2"}'}},
+    ]
+    requests = []
+
+    def responder(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            message = {"role": "assistant", "content": None,
+                       "reasoning_details": first_details, "tool_calls": calls}
+        elif len(requests) == 2:
+            sent = body["messages"]
+            assert sent[1]["reasoning_details"] == first_details
+            assert [call["id"] for call in sent[1]["tool_calls"]] == [
+                "provider-call-A", "provider-call-B"]
+            assert [item["tool_call_id"] for item in sent[2:4]] == [
+                "provider-call-A", "provider-call-B"]
+            message = {"role": "assistant", "content": "",
+                       "reasoning_details": second_details, "tool_calls": [
+                           {"type": "function", "id": "provider-call-C",
+                            "function": {"name": "calculator", "arguments": "{}"}}]}
+        else:
+            sent = body["messages"]
+            assert sent[1]["reasoning_details"] == first_details
+            assert sent[4]["reasoning_details"] == second_details
+            assert sent[4]["tool_calls"][0]["id"] == sent[5]["tool_call_id"] == "provider-call-C"
+            message = {"role": "assistant", "content": "done"}
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "tool_calls" if message.get("tool_calls") else "stop",
+            "message": message,
+        }]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test-fixture")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(
+        transport=httpx.MockTransport(responder), **kwargs))
+
+    async def run():
+        adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+        history = [{"role": "user", "content": "calculate"}]
+        tools = ({"type": "function", "function": {
+            "name": "calculator", "parameters": {"type": "object"}}},)
+        for expected in (first_details, second_details):
+            turn = await adapter.chat(ChatRequest(messages=history, tools=tools))
+            assert turn.reasoning_details == expected
+            history.append(dict(turn.assistant_message))
+            for call in turn.tool_calls:
+                history.append({"role": "tool", "tool_name": call.name, "content": "result"})
+        final = await adapter.chat(ChatRequest(messages=history, tools=tools))
+        assert final.content == "done"
+        assert final.reasoning_details is None
+
+    asyncio.run(run())
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("details", [{}, "text", [None], ["text"]])
+def test_openrouter_rejects_malformed_reasoning_details(details):
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    with pytest.raises(ModelProtocolError, match="reasoning_details"):
+        adapter._openai_turn({"choices": [{"message": {
+            "content": "ok", "reasoning_details": details}}]}, ChatRequest(messages=()))
+
+
+@pytest.mark.parametrize("ids", [[None], [""], ["duplicate", "duplicate"]])
+def test_openrouter_rejects_missing_or_duplicate_provider_tool_ids(ids):
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    calls = [{"type": "function", "id": value, "function": {
+        "name": "calculator", "arguments": "{}"}} for value in ids]
+    with pytest.raises(ModelProtocolError, match="tool call ID|tool call is missing"):
+        adapter._openai_turn({"choices": [{"message": {
+            "content": "", "tool_calls": calls}}]}, ChatRequest(messages=()))
+
+
+def test_provider_reasoning_is_not_forwarded_to_other_adapters():
+    from mai.llm.llamacpp import _openai_messages
+
+    history = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "", "reasoning_details": [
+            {"type": "reasoning.encrypted", "data": "opaque-test"}],
+         "tool_calls": [{"type": "function", "id": "provider-id",
+                         "function": {"name": "calculator", "arguments": {}}}]},
+        {"role": "tool", "tool_name": "calculator", "content": "done"},
+    ]
+    local = _openai_messages(history)
+    assert "reasoning_details" not in local[1]
+    assert local[1]["tool_calls"][0]["id"] == local[2]["tool_call_id"] == "call_1_0"
+    openai = CloudAPIAdapter("openai", ModelConfig(model="example"))
+    assert openai._openai_payload(ChatRequest(messages=history))["messages"] == local
+    assert history[1]["reasoning_details"][0]["data"] == "opaque-test"
+
+
+def test_openrouter_preserves_empty_reasoning_array():
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    turn = adapter._openai_turn({"choices": [{"message": {
+        "content": "ok", "reasoning_details": []}}]}, ChatRequest(messages=()))
+    assert turn.reasoning_details == []

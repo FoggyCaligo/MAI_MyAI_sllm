@@ -6,6 +6,7 @@ No provider fallback. Tool calls are normalized to the existing MAI contract.
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import json
 import os
 from typing import Any
@@ -78,7 +79,7 @@ class CloudAPIAdapter:
     def _openai_payload(self, request: ChatRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": _openai_messages(request.messages),
+            "messages": _openai_messages(request.messages, preserve_provider_state=self.provider == "openrouter"),
             "stream": False,
         }
         if request.tools:
@@ -183,6 +184,7 @@ class CloudAPIAdapter:
         if not isinstance(content, str):
             raise ModelProtocolError("Cloud response content must be text")
         calls: list[NativeToolCall] = []
+        provider_call_ids: list[str] = []
         for raw in msg.get("tool_calls") or []:
             if raw.get("type") != "function":
                 raise ModelProtocolError("Unsupported cloud tool call type")
@@ -195,14 +197,30 @@ class CloudAPIAdapter:
             if not isinstance(args, dict):
                 raise ModelProtocolError("Cloud tool arguments must be an object")
             calls.append(NativeToolCall(name=fn["name"], arguments=args))
+            if self.provider == "openrouter":
+                call_id = raw.get("id")
+                if not isinstance(call_id, str) or not call_id.strip():
+                    raise ModelProtocolError("OpenRouter tool call is missing its ID")
+                if call_id in provider_call_ids:
+                    raise ModelProtocolError("duplicate OpenRouter tool call ID")
+                provider_call_ids.append(call_id)
         if request.response_format is not None and not content.strip():
             raise ModelProtocolError("Cloud structured response is empty")
-        # Reasoning is never persisted as a fabricated response.
         normalized: dict[str, Any] = {"role": "assistant", "content": content}
+        if self.provider == "openrouter":
+            details = msg.get("reasoning_details")
+            if details is not None:
+                if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
+                    raise ModelProtocolError("OpenRouter reasoning_details must be an array of objects")
+                # Treat provider state as opaque: preserve signatures, order and unknown fields.
+                normalized["reasoning_details"] = deepcopy(details)
         if calls:
             normalized["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}} for c in calls
             ]
+            if self.provider == "openrouter":
+                for call, call_id in zip(normalized["tool_calls"], provider_call_ids, strict=True):
+                    call["id"] = call_id
         return ModelTurn(content=content, thinking="", tool_calls=tuple(calls), assistant_message=normalized)
 
     def _anthropic_turn(self, data: dict[str, Any], request: ChatRequest) -> ModelTurn:

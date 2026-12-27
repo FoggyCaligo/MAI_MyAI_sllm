@@ -73,6 +73,11 @@ class ModelTurn:
     assistant_message: Message
 
     @property
+    def reasoning_details(self) -> list[JsonObject] | None:
+        """Structured provider state; assistant_message is the single source of truth."""
+        return self.assistant_message.get("reasoning_details")
+
+    @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
 
