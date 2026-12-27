@@ -338,3 +338,116 @@ def test_normal_google_navigation_is_not_a_challenge():
 def test_google_http_error_is_not_empty_results():
     with pytest.raises(web_module.SearchProviderProtocolError):
         web_module._check_google_search_response("https://www.google.com/search", 503)
+
+
+def test_auto_browser_provider_order_and_diagnostics(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    calls = []
+
+    def search(query, maximum, provider):
+        calls.append(provider)
+        if provider == "bing":
+            raise TimeoutError("visible results unavailable")
+        return {"provider": "playwright_naver", "status": "results", "results": [{"rank": 1, "title": "Found", "url": "https://example.org"}]}
+
+    monkeypatch.setattr(web_module, "_chromium_search", search)
+    result = web_module.web_search("test news")
+    assert calls == ["bing", "naver"]
+    assert result["provider"] == "playwright_naver"
+    assert result["provider_attempts"][0]["failure_kind"] == "timeout"
+    assert result["provider_attempts"][1] == {"provider": "naver", "status": "results"}
+
+
+def test_auto_bing_success_does_not_call_other_providers(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    calls = []
+
+    def search(query, maximum, provider):
+        calls.append(provider)
+        return {"provider": "playwright_bing", "status": "results", "results": []}
+
+    monkeypatch.setattr(web_module, "_chromium_search", search)
+    assert web_module.web_search("test news")["provider"] == "playwright_bing"
+    assert calls == ["bing"]
+
+
+def test_explicit_provider_does_not_silently_switch(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    calls = []
+    cause = web_module.SearchProviderBlockedError("blocked")
+
+    def search(query, maximum, provider):
+        calls.append(provider)
+        raise cause
+
+    monkeypatch.setattr(web_module, "_chromium_search", search)
+    with pytest.raises(web_module.WebSearchError) as caught:
+        web_module.web_search("test news", provider="naver")
+    assert calls == ["naver"]
+    assert caught.value.provider == "naver"
+    assert caught.value.__cause__ is cause
+    assert caught.value.result["provider_attempts"][0]["failure_kind"] == "access_blocked"
+
+
+def test_auto_browser_failures_fall_back_to_ddgs_once(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    calls = []
+    def search(query, maximum, provider):
+        calls.append(provider)
+        raise web_module.SearchProviderProtocolError("invalid response")
+    class EmptyDDGS(FakeDDGS):
+        def text(self, *args, **kwargs):
+            calls.append("ddgs")
+            return []
+    monkeypatch.setattr(web_module, "_chromium_search", search)
+    monkeypatch.setattr(web_module, "DDGS", EmptyDDGS)
+    result = web_module.web_search("test news")
+    assert calls == ["bing", "naver", "ddgs"]
+    assert result["status"] == "no_results"
+    assert [x["status"] for x in result["provider_attempts"]] == ["provider_error", "provider_error", "no_results"]
+
+
+def test_unexpected_programming_error_not_hidden_by_another_provider(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    calls = []
+    def search(query, maximum, provider):
+        calls.append(provider)
+        raise TypeError("implementation bug")
+    monkeypatch.setattr(web_module, "_chromium_search", search)
+    with pytest.raises(TypeError, match="implementation bug"):
+        web_module.web_search("test news")
+    assert calls == ["bing"]
+
+
+def test_bing_decodes_observed_redirect_and_deduplicates():
+    import base64
+    from urllib.parse import urlencode
+
+    target = "https://example.org/article?q=1"
+    encoded = base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+    redirect = "https://www.bing.com/ck/a?" + urlencode({"u": "a1" + encoded})
+    rows = [
+        {"url": redirect, "title": "Observed title", "snippet": "Observed summary"},
+        {"url": target, "title": "Duplicate"},
+        {"url": "https://www.bing.com/ck/a?u=invalid", "title": "Unknown redirect"},
+        {"url": "javascript:alert(1)", "title": "Unsafe scheme"},
+    ]
+    result = web_module._browser_search_results("bing", rows, 4)
+    assert result == [{"rank": 1, "url": target, "title": "Observed title", "snippet": "Observed summary"}]
+
+
+def test_naver_results_preserve_displayed_title_and_url():
+    rows = [{"url": "https://example.org/post", "title": "제목", "snippet": "검색 요약"}]
+    assert web_module._browser_search_results("naver", rows, 5) == [
+        {"rank": 1, **rows[0]},
+    ]
+
+
+def test_browser_provider_cannot_return_empty_unrecognized_results():
+    with pytest.raises(web_module.SearchProviderProtocolError):
+        web_module._browser_search_results("naver", [{"url": "https://example.org", "title": ""}], 5)
+
+
+def test_naver_wrong_endpoint_is_not_a_successful_empty_search():
+    with pytest.raises(web_module.SearchProviderProtocolError):
+        web_module._check_browser_search_response("naver", "https://search.naver.com/other", 200)
