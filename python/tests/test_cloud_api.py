@@ -179,3 +179,32 @@ def test_openrouter_preserves_empty_reasoning_array():
     turn = adapter._openai_turn({"choices": [{"message": {
         "content": "ok", "reasoning_details": []}}]}, ChatRequest(messages=()))
     assert turn.reasoning_details == []
+
+
+def test_provider_state_is_scoped_to_the_original_provider_and_model():
+    from mai.llm.llamacpp import _openai_messages
+
+    details = [{"type": "reasoning.encrypted", "data": "opaque-fixture"}]
+    for source in ({"provider": "llamacpp", "model": "local-A"},
+                   {"provider": "openrouter", "model": "vendor/A"}):
+        history = [
+            {"role": "user", "content": "calculate"},
+            {"role": "assistant", "content": "", "_provider_state_source": source,
+             "reasoning_details": details, "reasoning_content": "fixture",
+             "tool_calls": [{"type": "function", "id": "real-id", "function": {
+                 "name": "calculator", "arguments": {}}}]},
+            {"role": "tool", "tool_name": "calculator", "content": "done"},
+        ]
+        same = _openai_messages(history, provider_state_source=source)
+        assert same[1]["reasoning_details"] == details
+        assert same[1]["reasoning_content"] == "fixture"
+        assert same[1]["tool_calls"][0]["id"] == same[2]["tool_call_id"] == "real-id"
+        assert "_provider_state_source" not in same[1]
+        for other in (None, {"provider": source["provider"], "model": "different"},
+                      {"provider": "openrouter" if source["provider"] == "llamacpp" else "llamacpp",
+                       "model": source["model"]}):
+            sent = _openai_messages(history, provider_state_source=other)
+            assert "reasoning_details" not in sent[1]
+            assert "reasoning_content" not in sent[1]
+            assert "_provider_state_source" not in sent[1]
+            assert sent[1]["tool_calls"][0]["id"] == sent[2]["tool_call_id"] == "call_1_0"

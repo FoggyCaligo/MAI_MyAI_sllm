@@ -79,7 +79,11 @@ class CloudAPIAdapter:
     def _openai_payload(self, request: ChatRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": _openai_messages(request.messages, preserve_provider_state=self.provider == "openrouter"),
+            "messages": _openai_messages(
+                request.messages,
+                provider_state_source={"provider": self.provider, "model": self.config.model}
+                if self.provider == "openrouter" else None,
+            ),
             "stream": False,
         }
         if request.tools:
@@ -208,6 +212,7 @@ class CloudAPIAdapter:
             raise ModelProtocolError("Cloud structured response is empty")
         normalized: dict[str, Any] = {"role": "assistant", "content": content}
         if self.provider == "openrouter":
+            normalized["_provider_state_source"] = {"provider": self.provider, "model": self.config.model}
             details = msg.get("reasoning_details")
             if details is not None:
                 if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
