@@ -72,6 +72,8 @@ def test_no_results_guidance_survives_later_history_compaction():
     response = {
         "query": "rare exact phrase",
         "provider": "ddgs",
+        "region": "wt-wt",
+        "chromium_error": "SearchProviderBlockedError: challenge",
         "provider_pages": 0,
         "stopped_on_empty_page": 1,
         "status": "no_results",
@@ -89,6 +91,8 @@ def test_no_results_guidance_survives_later_history_compaction():
     assert views.initial_content == original
     later = json.loads(views.compact_history_content)
     assert later["status"] == "no_results"
+    assert later["region"] == "wt-wt"
+    assert later["chromium_error"] == response["chromium_error"]
     assert later["results"] == []
     assert later["search_scope"] == "requested_query"
     assert later["suggested_next_action"] == response["suggested_next_action"]

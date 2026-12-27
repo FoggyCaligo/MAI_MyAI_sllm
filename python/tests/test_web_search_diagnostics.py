@@ -7,6 +7,13 @@ import pytest
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from mai.tools import web as web_module
+from mai.agent.tool_errors import tool_failure_payload
+
+
+@pytest.fixture(autouse=True)
+def _offline_ddgs_tests(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "0")
+    monkeypatch.delenv("MAI_WEB_SEARCH_REGION", raising=False)
 
 
 class FakeDDGS:
@@ -148,7 +155,8 @@ def test_empty_later_page_without_usable_previous_results_is_not_success(monkeyp
     monkeypatch.setattr(web_module, "DDGS", NoUsableDDGS)
     with pytest.raises(web_module.WebSearchError) as caught:
         web_module.web_search("test news")
-    assert caught.value.page == 2
+    assert caught.value.page == 1
+    assert caught.value.result["failure_kind"] == "invalid_response"
 
 
 def test_first_empty_provider_page_is_successful_no_results(monkeypatch):
@@ -172,16 +180,16 @@ def test_first_empty_provider_page_is_successful_no_results(monkeypatch):
     assert "동의어" in result["suggested_next_action"]["guidance"]
 
 
-def test_filtered_out_provider_records_are_no_results(monkeypatch):
+def test_filtered_out_provider_records_are_not_genuine_empty_results(monkeypatch):
     class InvalidRowsDDGS(FakeDDGS):
         def text(self, query, *, page, **kwargs):
             return [{"title": "no URL"}]
 
     monkeypatch.setattr(web_module, "DDGS", InvalidRowsDDGS)
-    result = web_module.web_search("test news")
-    assert result["results"] == []
-    assert result["status"] == "no_results"
-    assert result["message"] == "이 검색어로 확인된 결과가 없습니다."
+    with pytest.raises(web_module.WebSearchError) as caught:
+        web_module.web_search("test news")
+    assert caught.value.result["status"] == "provider_error"
+    assert caught.value.result["failure_kind"] == "invalid_response"
 
 
 
@@ -267,3 +275,66 @@ def test_google_fallback_failure_propagates_explicitly(monkeypatch):
         web_module.web_search("test news")
     assert requests == [None, "google"]
     assert caught.value.__cause__ is fallback_error
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, "wt-wt"), ("kr-ko", "kr-ko")])
+def test_search_region_default_and_override_reach_all_ddgs_paths(monkeypatch, configured, expected):
+    calls = []
+    if configured is not None:
+        monkeypatch.setenv("MAI_WEB_SEARCH_REGION", configured)
+
+    class SearchDDGS(FakeDDGS):
+        def text(self, query, *, page, region, backend=None, **kwargs):
+            calls.append((page, region, backend))
+            if page == 1 and backend is None:
+                raise TimeoutException("temporary failure")
+            return [] if page == 2 else [{"href": "https://example.com", "title": "Observed"}]
+
+    monkeypatch.setattr(web_module, "DDGS", SearchDDGS)
+    response = web_module.web_search("test news")
+    assert calls == [(1, expected, None), (1, expected, "google"), (2, expected, None)]
+    assert response["region"] == expected
+
+
+def test_chromium_block_and_ddgs_ambiguous_failure_keep_original_type(monkeypatch):
+    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
+    original = DDGSException("No results found.")
+
+    def blocked(*args):
+        raise web_module.SearchProviderBlockedError("Google returned its challenge endpoint")
+
+    class AmbiguousDDGS(FakeDDGS):
+        def text(self, *args, **kwargs):
+            raise original
+
+    monkeypatch.setattr(web_module, "_chromium_search", blocked)
+    monkeypatch.setattr(web_module, "DDGS", AmbiguousDDGS)
+    with pytest.raises(web_module.WebSearchError) as caught:
+        web_module.web_search("test news")
+    error = caught.value
+    assert error.__cause__ is original
+    payload = tool_failure_payload(error)
+    assert payload["ok"] is False
+    assert payload["details"]["status"] == "provider_error"
+    assert payload["details"]["failure_kind"] == "unconfirmed_provider_failure"
+    assert payload["details"]["cause_type"] == "DDGSException"
+    assert "SearchProviderBlockedError" in payload["details"]["chromium_error"]
+
+
+@pytest.mark.parametrize(("url", "status"), [
+    ("https://www.google.com/sorry/index", 200),
+    ("https://www.google.com/search", 429),
+    ("https://www.google.com/search", 403),
+])
+def test_google_challenge_is_an_explicit_provider_failure(url, status):
+    with pytest.raises(web_module.SearchProviderBlockedError):
+        web_module._check_google_search_response(url, status)
+
+
+def test_normal_google_navigation_is_not_a_challenge():
+    web_module._check_google_search_response("https://www.google.com/search?q=example", 200)
+
+
+def test_google_http_error_is_not_empty_results():
+    with pytest.raises(web_module.SearchProviderProtocolError):
+        web_module._check_google_search_response("https://www.google.com/search", 503)
