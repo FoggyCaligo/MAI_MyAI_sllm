@@ -133,9 +133,11 @@ class LlamaCppAdapter:
         return ModelTurn(content=content, thinking=thinking, tool_calls=tuple(calls), assistant_message=assistant)
 
 
-def _openai_message(message: Mapping[str, Any]) -> dict[str, Any]:
+def _openai_message(message: Mapping[str, Any], *, preserve_provider_state: bool = False) -> dict[str, Any]:
     """Convert MAI tool-call argument objects to OpenAI JSON strings."""
     result = dict(message)
+    if not preserve_provider_state:
+        result.pop("reasoning_details", None)
     images = result.pop("images", None)
     if images:
         if result.get("role") != "user" or not isinstance(images, (list, tuple)):
@@ -174,12 +176,18 @@ def _openai_message(message: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
             raise ModelProtocolError("outgoing tool-call arguments must be an object")
         function["arguments"] = json.dumps(arguments, ensure_ascii=False)
-        normalized.append({"type": "function", "function": function})
+        normalized_call: dict[str, Any] = {"type": "function", "function": function}
+        if preserve_provider_state:
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ModelProtocolError("outgoing provider tool call is missing its ID")
+            normalized_call["id"] = call_id
+        normalized.append(normalized_call)
     result["tool_calls"] = normalized
     return result
 
  
-def _openai_messages(messages: Any) -> list[dict[str, Any]]:
+def _openai_messages(messages: Any, *, preserve_provider_state: bool = False) -> list[dict[str, Any]]:
     """Pair Ollama-style tool result messages with stable OpenAI tool_call_id values."""
     out: list[dict[str, Any]] = []
     pending: list[tuple[str, str]] = []
@@ -195,11 +203,15 @@ def _openai_messages(messages: Any) -> list[dict[str, Any]]:
             message["tool_call_id"] = call_id
             out.append(message)
             continue
-        normalized = _openai_message(message)
+        normalized = _openai_message(message, preserve_provider_state=preserve_provider_state)
         normalized.pop("thinking", None)
         if normalized.get("tool_calls"):
+            batch_ids: set[str] = set()
             for index, tool_call in enumerate(normalized["tool_calls"]):
-                call_id = f"call_{turn_index}_{index}"
+                call_id = tool_call["id"] if preserve_provider_state else f"call_{turn_index}_{index}"
+                if call_id in batch_ids:
+                    raise ModelProtocolError("duplicate outgoing tool call ID")
+                batch_ids.add(call_id)
                 tool_call["id"] = call_id
                 pending.append((tool_call["function"]["name"], call_id))
         out.append(normalized)
