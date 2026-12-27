@@ -44,6 +44,12 @@
 
 도구 자체가 잘라낸 결과와 원문 저장소의 페이지네이션은 다르다. 저장된 결과 전체를 읽어도 원래 도구가 탐색하지 않은 항목까지 얻는 것은 아니다. 제한된 관측으로 전체 수·완전한 부재를 단정하지 않는다.
 
+## 웹 검색 지역과 제공자 오류 진단
+
+DDGS의 기본 검색 지역은 `wt-wt`(전 세계)이다. 필요한 경우 `.env`의 `MAI_WEB_SEARCH_REGION`으로 변경할 수 있으며 기존 Google 백엔드 재시도에도 동일한 지역을 적용한다. 이 설정은 검색 결과의 언어나 검색 정확도를 보장하지 않는다. Chromium Google 검색은 기존 표시 언어 설정을 유지한다.
+
+Chromium이 Google의 차단 확인 경로나 HTTP 403/429를 반환하면 결과 요소 타임아웃을 기다리지 않고 제공자 차단으로 기록한다. 자동화 확인을 우회하지 않는다. 기존 DDGS 경로가 실패하면 `WebSearchError`의 원래 예외 타입과 원인 체인을 보존하며, `details.status=provider_error`, `failure_kind`, `chromium_error`, `region`으로 진단한다. 모호한 DDGS 예외는 구분 불가능한 제공자 실패로 남긴다. 실제 응답 목록이 비어 있지 않은데 사용할 URL이 하나도 없는 경우는 정상 0건이 아니라 응답 계약 위반이다.
+
 ## 웹 검색의 정상적인 0건 결과
 
 DDGS가 정상적으로 빈 결과 목록을 반환했을 때 `web_search`는 `results=[]`, `status=no_results`, `search_scope=requested_query`, `message=이 검색어로 확인된 결과가 없습니다.`를 반환한다. 이것은 **검색 성공 + 해당 검색어 기준 결과 0건**이며 도구 실행은 `ok=true`이다. `suggested_next_action={type: reformulate_query, guidance: ..., mandatory: false}`를 함께 전달하여 다른 검색어·동의어·언어·검색 범위를 시도할 수 있음을 안내하지만 **재검색을 강제하지는 않는다**. `status=no_results`를 전역적인 정보 부재로 해석해서는 안 된다. 검색 제공자의 네트워크 실패·타임아웃·요청 제한 또는 구분 불가능한 예외는 `WebSearchError`와 도구 실행 `ok=false`를 유지한다. 원문 결과뿐 아니라 이후 모델 문맥에 남는 축약 결과에도 이 상태와 안내를 보존한다.
