@@ -5,13 +5,15 @@ public HTTP(S) destinations and validates every redirect target before access.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import os
 import logging
 import math
 import socket
-from typing import Any
-from urllib.parse import urlencode, urljoin, urlsplit
+from typing import Any, Literal
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -26,6 +28,8 @@ _LOG = logging.getLogger("uvicorn.error")
 
 WEB_SEARCH_PAGE_COUNT = 3
 WEB_SEARCH_DEFAULT_REGION = "wt-wt"
+WEB_SEARCH_BROWSER_PROVIDERS = ("bing", "naver")
+WebSearchProvider = Literal["auto", "bing", "naver", "google", "ddgs"]
 WEB_SEARCH_DEFAULT_RESULTS = 10
 WEB_SEARCH_MAX_RESULTS = 15
 WEB_SEARCH_SNIPPET_CHARS = 160
@@ -40,10 +44,11 @@ class WebSearchError(RuntimeError):
     def __init__(
         self, *, query: str, page: int | None, completed_pages: int,
         original: Exception, region: str = WEB_SEARCH_DEFAULT_REGION,
-        chromium_error: str | None = None,
+        chromium_error: str | None = None, provider: str = "ddgs",
+        provider_attempts: list[dict[str, object]] | None = None,
     ) -> None:
         self.query = query
-        self.provider = "ddgs"
+        self.provider = provider
         self.page = page
         self.completed_pages = completed_pages
         self.cause_type = type(original).__name__
@@ -60,6 +65,7 @@ class WebSearchError(RuntimeError):
             "cause_type": self.cause_type,
             "cause_message": self.cause_message,
             "chromium_error": chromium_error,
+            "provider_attempts": list(provider_attempts or []),
         }
         super().__init__(
             f"web search failed: provider={self.provider} region={region} page={page} "
@@ -83,6 +89,7 @@ class WebFetchError(RuntimeError):
 class WebSearchInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, description="Web search query")
+    provider: WebSearchProvider = Field(default="auto", description="auto: Bing, then Naver, then DDGS on provider failure; or select a single provider explicitly")
     max_results: int = Field(
         default=WEB_SEARCH_DEFAULT_RESULTS,
         ge=1,
@@ -151,53 +158,159 @@ def _check_google_search_response(url: str, status: int | None) -> None:
         raise SearchProviderProtocolError(f"Google search HTTP {status}")
 
 
-def _chromium_search(query: str, max_results: int) -> dict[str, object]:
-    """Independent Python Chromium search; no Rust binary or external account."""
-    from playwright.sync_api import sync_playwright
+_BROWSER_SEARCH_ENDPOINTS = {
+    "bing": ("https://www.bing.com/search", "q", "li.b_algo h2 a:visible"),
+    "naver": (
+        "https://search.naver.com/search.naver",
+        "query",
+        '#main_pack a[data-heatmap-target=".link"]:has(> span.sds-comps-text-ellipsis-1):visible',
+    ),
+    "google": ("https://www.google.com/search", "q", "a:has(h3):visible"),
+}
 
-    results = []
-    seen = set()
-    with sync_playwright() as playwright:
-        options = {"headless": True}
-        if os.getenv("MAI_PYTHON_CHROME_PATH"):
-            options["executable_path"] = os.environ["MAI_PYTHON_CHROME_PATH"]
-        browser = playwright.chromium.launch(**options)
-        try:
-            context = browser.new_context(accept_downloads=False, service_workers="block")
-            def authorize(route):
-                try:
-                    _validate_public_url(route.request.url)
-                except (ValueError, RuntimeError):
-                    route.abort()
+
+def _observed_http_url(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password):
+            return None
+    except ValueError:
+        return None
+    return value
+
+
+def _bing_result_url(value: object) -> str | None:
+    """Decode only Bing's observed a1 redirect format; never guess a destination."""
+    url = _observed_http_url(value)
+    if url is None:
+        return None
+    parsed = urlsplit(url)
+    if parsed.hostname not in {"bing.com", "www.bing.com"} or parsed.path != "/ck/a":
+        return url
+    targets = parse_qs(parsed.query).get("u", [])
+    if len(targets) != 1 or not targets[0].startswith("a1"):
+        return None
+    encoded = targets[0][2:]
+    try:
+        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+        return _observed_http_url(raw.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeError):
+        return None
+
+
+def _browser_search_results(provider: str, items: list[dict[str, object]], max_results: int) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in items:
+        url = _bing_result_url(item.get("url")) if provider == "bing" else _observed_http_url(item.get("url"))
+        title = _compact_search_text(item.get("title"), max_chars=200)
+        if not url or not title or url in seen:
+            continue
+        seen.add(url)
+        results.append({
+            "rank": len(results) + 1, "title": title, "url": url,
+            "snippet": _compact_search_text(item.get("snippet"), max_chars=WEB_SEARCH_SNIPPET_CHARS),
+        })
+        if len(results) >= max_results:
+            break
+    if not results:
+        raise SearchProviderProtocolError(f"{provider} returned no recognizable visible search results")
+    return results
+
+
+def _check_browser_search_response(provider: str, url: str, status: int | None) -> None:
+    if provider == "google":
+        _check_google_search_response(url, status)
+        return
+    if status is None:
+        raise SearchProviderProtocolError(f"{provider} navigation returned no HTTP response")
+    if status in {403, 429}:
+        raise SearchProviderBlockedError(f"{provider} search HTTP {status}")
+    if status >= 400:
+        raise SearchProviderProtocolError(f"{provider} search HTTP {status}")
+    expected = urlsplit(_BROWSER_SEARCH_ENDPOINTS[provider][0])
+    actual = urlsplit(url)
+    if (actual.hostname, actual.path) != (expected.hostname, expected.path):
+        raise SearchProviderProtocolError(f"{provider} navigation did not return the search endpoint")
+
+
+def _chromium_search(query: str, max_results: int, provider: str) -> dict[str, object]:
+    """Isolated browser search. Hidden or unrecognized results are not evidence."""
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
+
+    endpoint, parameter, selector = _BROWSER_SEARCH_ENDPOINTS[provider]
+    params = {parameter: query}
+    if provider in {"bing", "google"}:
+        params["hl"] = "ko"
+    try:
+        with sync_playwright() as playwright:
+            options = {"headless": True}
+            if os.getenv("MAI_PYTHON_CHROME_PATH"):
+                options["executable_path"] = os.environ["MAI_PYTHON_CHROME_PATH"]
+            browser = playwright.chromium.launch(**options)
+            try:
+                context = browser.new_context(accept_downloads=False, service_workers="block")
+                def authorize(route):
+                    try:
+                        _validate_public_url(route.request.url)
+                    except (ValueError, RuntimeError):
+                        route.abort()
+                    else:
+                        route.continue_()
+                context.route("**/*", authorize)
+                page = context.new_page()
+                response = page.goto(endpoint + "?" + urlencode(params),
+                                     wait_until="domcontentloaded", timeout=30000)
+                _check_browser_search_response(provider, page.url, response.status if response else None)
+                matching = page.locator(selector)
+                matching.first.wait_for(timeout=12000)
+                if provider == "naver":
+                    # Search-result title and description links are distinctly
+                    # marked by Naver's rendered component structure.
+                    rows = matching.evaluate_all("""nodes => {
+                        const summaries = new Map();
+                        for (const a of document.querySelectorAll('#main_pack a[data-heatmap-target=".link"]')) {
+                            const body = a.querySelector(':scope > span.sds-comps-text-type-body1');
+                            if (body && a.getClientRects().length && getComputedStyle(a).visibility === 'visible') {
+                                summaries.set(a.href, body.innerText);
+                            }
+                        }
+                        return nodes.map(a => ({
+                            title: a.querySelector(':scope > span.sds-comps-text-ellipsis-1').innerText,
+                            url: a.href, snippet: summaries.get(a.href) || ''
+                        }));
+                    }""")
+                elif provider == "bing":
+                    rows = matching.evaluate_all("""nodes => nodes.map(a => ({
+                        title: a.innerText, url: a.href,
+                        snippet: a.closest('li.b_algo')?.querySelector('.b_caption p')?.innerText || ''
+                    }))""")
                 else:
-                    route.continue_()
-            context.route("**/*", authorize)
-            page = context.new_page()
-            response = page.goto("https://www.google.com/search?" + urlencode({"q": query, "hl": "ko"}),
-                                 wait_until="domcontentloaded", timeout=30000)
-            _check_google_search_response(page.url, response.status if response else None)
-            page.locator("a:has(h3)").first.wait_for(timeout=12000)
-            for item in page.locator("a:has(h3)").evaluate_all(
-                "(nodes) => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
-            ):
-                url = item.get("url", "")
-                parsed = urlsplit(url)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or url in seen:
-                    continue
-                seen.add(url)
-                results.append({"rank": len(results)+1, "title": _compact_search_text(item.get("title"), max_chars=200), "url": url, "snippet": ""})
-                if len(results) >= max_results:
-                    break
-            if not results:
-                raise SearchProviderProtocolError("Chromium returned no recognizable search results")
-        finally:
-            browser.close()
-    return {"query": query, "provider": "playwright_chromium", "results": results,
+                    rows = matching.evaluate_all(
+                        "nodes => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
+                    )
+                results = _browser_search_results(provider, rows, max_results)
+            finally:
+                browser.close()
+    except PlaywrightTimeoutError as exc:
+        raise TimeoutError(f"{provider} visible search results timed out") from exc
+    except PlaywrightError as exc:
+        raise SearchProviderProtocolError(f"{provider} browser request failed: {exc}") from exc
+    return {"query": query, "provider": f"playwright_{provider}", "results": results,
             "status": "results", "message": None, "search_scope": "requested_query",
             "suggested_next_action": None}
 
 
-def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dict[str, object]:
+def _provider_attempt(provider: str, exc: Exception) -> dict[str, object]:
+    return {"provider": provider, "status": "provider_error",
+            "failure_kind": _search_failure_kind(exc), "cause_type": type(exc).__name__,
+            "cause_message": str(exc)}
+
+
+def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS, provider: WebSearchProvider = "auto") -> dict[str, object]:
     clean_query = query.strip()
     if not clean_query:
         raise ValueError("query must be non-empty")
@@ -207,13 +320,34 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
     region = os.getenv("MAI_WEB_SEARCH_REGION", WEB_SEARCH_DEFAULT_REGION).strip()
     if not region:
         raise ValueError("MAI_WEB_SEARCH_REGION must be non-empty")
+    if provider not in ("auto", "ddgs", *_BROWSER_SEARCH_ENDPOINTS):
+        raise ValueError("Unsupported web search provider")
     browser_error = None
-    if os.getenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1") != "0":
-        try:
-            return _chromium_search(clean_query, max_results)
-        except Exception as exc:
-            browser_error = f"{type(exc).__name__}: {exc}"
-            _LOG.warning("Chromium search failed; falling back to ddgs: %s", browser_error)
+    attempts: list[dict[str, object]] = []
+    browser_enabled = os.getenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1") != "0"
+    if provider in _BROWSER_SEARCH_ENDPOINTS and not browser_enabled:
+        raise ValueError("Browser search is disabled by configuration")
+    browser_providers = WEB_SEARCH_BROWSER_PROVIDERS if provider == "auto" else (
+        (provider,) if provider in _BROWSER_SEARCH_ENDPOINTS else ()
+    )
+    if browser_enabled:
+        for browser_provider in browser_providers:
+            try:
+                result = _chromium_search(clean_query, max_results, browser_provider)
+                result["provider_attempts"] = [*attempts, {"provider": browser_provider, "status": "results"}]
+                return result
+            except (SearchProviderBlockedError, SearchProviderProtocolError, TimeoutError) as exc:
+                attempts.append(_provider_attempt(browser_provider, exc))
+                browser_error = "; ".join(
+                    f"{a['provider']}: {a['cause_type']}: {a['cause_message']}" for a in attempts
+                )
+                _LOG.warning("Chromium search failed provider=%s: %s", browser_provider, exc)
+                if provider != "auto":
+                    raise WebSearchError(
+                        query=clean_query, page=None, completed_pages=0, original=exc,
+                        region=region, provider=browser_provider, chromium_error=browser_error,
+                        provider_attempts=attempts,
+                    ) from exc
 
     results_per_page = max(1, math.ceil(max_results / WEB_SEARCH_PAGE_COUNT))
     merged: list[dict[str, Any]] = []
@@ -298,6 +432,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
         raise WebSearchError(
             query=clean_query, page=page, completed_pages=completed_pages,
             original=exc, region=region, chromium_error=browser_error,
+            provider_attempts=[*attempts, _provider_attempt("ddgs", exc)],
         ) from exc
 
     results = [
@@ -309,6 +444,7 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS) -> dic
         "provider": "ddgs",
         "region": region,
         "chromium_error": browser_error,
+        "provider_attempts": [*attempts, {"provider": "ddgs", "status": "results" if results else "no_results"}],
         "provider_pages": completed_pages,
         "fallback_backend": "google" if fallback_pages else None,
         "fallback_pages": fallback_pages,
@@ -457,7 +593,9 @@ def register_web_tools(registry: ToolRegistry, *, timeout_seconds: float | None 
         description=(
             "Search the current public web. Use this for information that may have changed, recent news, "
             "external facts not present in memory or local files, or when the user explicitly asks to search "
-            "the web. Queries up to three provider result pages in one call and returns one compact merged list "
+            "the web. Auto searches Bing, then Naver, then DDGS only after provider failures; "
+            "use provider=naver or provider=bing to choose a specific source and search again for independent coverage. "
+            "DDGS queries up to three provider result pages; returns one compact list "
             "of ranked titles, URLs, and short snippets. If a later page has no results, earlier results remain "
             "valid; provider_pages reports completed pages and stopped_on_empty_page identifies that stop. "
             "A completed search with zero matches returns status=no_results and an optional "
