@@ -125,13 +125,14 @@ def test_openrouter_reasoning_and_provider_ids_roundtrip(monkeypatch):
             "name": "calculator", "parameters": {"type": "object"}}},)
         for expected in (first_details, second_details):
             turn = await adapter.chat(ChatRequest(messages=history, tools=tools))
-            assert turn.reasoning_details == expected
+            assert turn.reasoning_state == [{"format": "reasoning_details", "data": expected}]
+            assert not any(key in turn.assistant_message for key in ("thinking", "reasoning_details", "reasoning_content"))
             history.append(dict(turn.assistant_message))
             for call in turn.tool_calls:
                 history.append({"role": "tool", "tool_name": call.name, "content": "result"})
         final = await adapter.chat(ChatRequest(messages=history, tools=tools))
         assert final.content == "done"
-        assert final.reasoning_details is None
+        assert final.reasoning_state is None
 
     asyncio.run(run())
     assert len(requests) == 3
@@ -178,7 +179,7 @@ def test_openrouter_preserves_empty_reasoning_array():
     adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
     turn = adapter._openai_turn({"choices": [{"message": {
         "content": "ok", "reasoning_details": []}}]}, ChatRequest(messages=()))
-    assert turn.reasoning_details == []
+    assert turn.reasoning_state == [{"format": "reasoning_details", "data": []}]
 
 
 def test_provider_state_is_scoped_to_the_original_provider_and_model():
@@ -190,7 +191,9 @@ def test_provider_state_is_scoped_to_the_original_provider_and_model():
         history = [
             {"role": "user", "content": "calculate"},
             {"role": "assistant", "content": "", "_provider_state_source": source,
-             "reasoning_details": details, "reasoning_content": "fixture",
+             "reasoning_state": [
+                 {"format": "reasoning_content", "data": "fixture"},
+                 {"format": "reasoning_details", "data": details}],
              "tool_calls": [{"type": "function", "id": "real-id", "function": {
                  "name": "calculator", "arguments": {}}}]},
             {"role": "tool", "tool_name": "calculator", "content": "done"},
@@ -200,6 +203,7 @@ def test_provider_state_is_scoped_to_the_original_provider_and_model():
         assert same[1]["reasoning_content"] == "fixture"
         assert same[1]["tool_calls"][0]["id"] == same[2]["tool_call_id"] == "real-id"
         assert "_provider_state_source" not in same[1]
+        assert "reasoning_state" not in same[1]
         for other in (None, {"provider": source["provider"], "model": "different"},
                       {"provider": "openrouter" if source["provider"] == "llamacpp" else "llamacpp",
                        "model": source["model"]}):
@@ -207,4 +211,42 @@ def test_provider_state_is_scoped_to_the_original_provider_and_model():
             assert "reasoning_details" not in sent[1]
             assert "reasoning_content" not in sent[1]
             assert "_provider_state_source" not in sent[1]
+            assert "reasoning_state" not in sent[1]
             assert sent[1]["tool_calls"][0]["id"] == sent[2]["tool_call_id"] == "call_1_0"
+
+
+def test_openrouter_thinking_is_diagnostic_only_and_state_is_opaque():
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    details = [{"type": "reasoning.text", "text": "provider text", "signature": "sig"},
+               {"type": "reasoning.encrypted", "data": "opaque"}]
+    turn = adapter._openai_turn({"choices": [{"message": {
+        "content": "ok", "reasoning": "readable diagnostic", "reasoning_details": details,
+    }}]}, ChatRequest(messages=()))
+    assert turn.thinking == "readable diagnostic"
+    assert turn.reasoning_state == [{"format": "reasoning_details", "data": details}]
+    assert "thinking" not in turn.assistant_message
+    assert "reasoning" not in turn.assistant_message
+    assert "reasoning_details" not in turn.assistant_message
+    request = adapter._openai_payload(ChatRequest(messages=(turn.assistant_message,)))
+    assert request["messages"][0]["reasoning_details"] == details
+    assert "reasoning_state" not in request["messages"][0]
+    assert "readable diagnostic" not in str(request)
+    detail_only = adapter._openai_turn({"choices": [{"message": {
+        "content": "ok", "reasoning_details": details,
+    }}]}, ChatRequest(messages=()))
+    assert detail_only.thinking == "provider text"
+
+
+@pytest.mark.parametrize("state", [
+    "bad", [{"format": "unknown", "data": "fixture"}],
+    [{"format": "reasoning_content", "data": []}],
+    [{"format": "reasoning_details", "data": "fixture"}],
+    [{"format": "reasoning_content", "data": "a"},
+     {"format": "reasoning_content", "data": "b"}],
+])
+def test_invalid_internal_reasoning_state_fails_before_request(state):
+    from mai.llm.llamacpp import _openai_messages
+    source = {"provider": "openrouter", "model": "vendor/model"}
+    with pytest.raises(ModelProtocolError):
+        _openai_messages([{"role": "assistant", "content": "", "reasoning_state": state,
+                           "_provider_state_source": source}], provider_state_source=source)

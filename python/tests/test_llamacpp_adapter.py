@@ -183,12 +183,12 @@ def test_local_native_reasoning_content_and_optional_structured_state():
             adapter = LlamaCppAdapter(ModelConfig(model="local", host="http://test"), client=client)
             history = [{"role": "user", "content": "calculate"}]
             first = await adapter.chat(ChatRequest(messages=history))
-            assert first.reasoning_details is None
+            assert first.reasoning_state == [{"format": "reasoning_content", "data": "local thought"}]
             assert first.thinking == "local thought"
             history += [first.assistant_message, {"role": "tool",
                         "tool_name": "calculator", "content": "result"}]
             second = await adapter.chat(ChatRequest(messages=history))
-            assert second.reasoning_details == [{"type": "reasoning.encrypted", "data": "opaque-fixture"}]
+            assert second.reasoning_state == [{"format": "reasoning_details", "data": [{"type": "reasoning.encrypted", "data": "opaque-fixture"}]}]
             history += [second.assistant_message, {"role": "user", "content": "continue"}]
             assert (await adapter.chat(ChatRequest(messages=history))).content == "done"
 

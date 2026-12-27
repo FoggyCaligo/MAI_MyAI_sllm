@@ -191,15 +191,20 @@ def test_local_stream_reasoning_state_and_native_ids_survive_three_rounds():
         async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:
             adapter = LlamaCppAdapter(ModelConfig(model="local", host="http://test"), client=client)
             history = [{"role": "user", "content": "calculate"}]
-            for expected in ([details_a, details_b], [details_c]):
+            for thought, expected in (("first thought", [details_a, details_b]),
+                                      ("second thought", [details_c])):
                 turn = await adapter.chat(ChatRequest(messages=history))
-                assert turn.reasoning_details == expected
+                assert turn.reasoning_state == [
+                    {"format": "reasoning_content", "data": thought},
+                    {"format": "reasoning_details", "data": expected},
+                ]
+                assert not any(key in turn.assistant_message for key in ("thinking", "reasoning_content", "reasoning_details"))
                 history.append(dict(turn.assistant_message))
                 for call in turn.tool_calls:
                     history.append({"role": "tool", "tool_name": call.name, "content": "done"})
             final = await adapter.chat(ChatRequest(messages=history))
             assert final.content == "done"
-            assert final.reasoning_details is None
+            assert final.reasoning_state is None
 
     asyncio.run(run())
     assert len(requests) == 3
