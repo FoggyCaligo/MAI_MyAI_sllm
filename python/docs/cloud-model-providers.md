@@ -27,14 +27,20 @@ tools, verification policy, and per-task timeout constant for fair comparison.
 Cloud API requests use `MODEL_REQUEST_TIMEOUT_SECONDS` unless overridden.
 Use private GAIA credentials and never commit dataset answer keys.
 
-## OpenRouter 추론 문맥 유지
+## 추론 상태와 진단 분리
 
-OpenRouter가 반환한 `reasoning_details` 배열은 같은 에이전트 실행의
-다음 모델 요청에 원본 구조와 순서 그대로 전달한다. 서명·암호화 데이터와
-공급자의 추가 필드를 변환하지 않는다. 도구 호출과 결과는 응답의 원본
-호출 ID로 연결한다. 형식 오류 또는 누락·중복된 도구 호출 ID는 명시적
-프로토콜 오류로 처리한다.
+OpenRouter와 로컬 llama.cpp는 공급자별 추론 응답을 내부의 단일
+`reasoning_state` 배열로 정규화한다. 각 항목은 `format`과 `data`로 구성되며,
+원본 `reasoning_content` 텍스트와 `reasoning_details` 배열을 구분한다.
+두 표현이 모두 제공되면 같은 컨테이너 내에 각각 한 번씩 보존한다.
+원본 배열 순서, 서명, 암호화 데이터 및 추가 필드는 변경하지 않는다.
 
-일반 응답이나 장기기억에 추론 데이터를 합치지 않는다. 공급자와 모델 ID가
-동일한 요청에만 해당 상태를 전달한다. 서로 다른 로컬 또는 외부 모델에는
-추론 원문·구조화 데이터와 원본 도구 호출 ID를 전달하지 않는다.
+`thinking`은 실시간 진단, UI 미리보기와 감사 로그에만 사용하며 모델 메시지
+이력 및 완료된 결과에 넣지 않는다. 요청 직렬화 시 출처(공급자·모델 ID)가
+일치하는 경우만 `reasoning_state`를 원래 API 필드로 복원한다. 도구 호출과
+결과는 원본 호출 ID를 유지하여 연결한다. 잘못된 상태 형식이나 누락·중복된
+필수 호출 ID는 명시적 프로토콜 오류로 처리한다.
+
+상태는 현재 작업의 도구 라운드 사이에만 보존한다. 완료·실패 시 반환되는
+메시지, 별도 답변 검증 요청 및 새 작업의 과거 대화에서는 추론 상태와 출처를
+제거한다. 작업 종료 시 실시간 thinking 미리보기를 비우되 감사 로그는 유지한다.

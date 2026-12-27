@@ -6,14 +6,13 @@ No provider fallback. Tool calls are normalized to the existing MAI contract.
 from __future__ import annotations
 
 import base64
-from copy import deepcopy
 import json
 import os
 from typing import Any
 
 import httpx
 
-from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall
+from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall, reasoning_state_from_wire
 from .errors import ModelChatTimeoutError, ModelProtocolError, ModelRequestError
 from .llamacpp import _openai_messages
 
@@ -211,14 +210,31 @@ class CloudAPIAdapter:
         if request.response_format is not None and not content.strip():
             raise ModelProtocolError("Cloud structured response is empty")
         normalized: dict[str, Any] = {"role": "assistant", "content": content}
+        thinking = ""
         if self.provider == "openrouter":
             normalized["_provider_state_source"] = {"provider": self.provider, "model": self.config.model}
-            details = msg.get("reasoning_details")
-            if details is not None:
-                if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
-                    raise ModelProtocolError("OpenRouter reasoning_details must be an array of objects")
-                # Treat provider state as opaque: preserve signatures, order and unknown fields.
-                normalized["reasoning_details"] = deepcopy(details)
+            state = reasoning_state_from_wire(msg)
+            if state:
+                normalized["reasoning_state"] = state
+            # Log only a provider-supplied text representation, never opaque data.
+            raw_thinking = msg.get("reasoning")
+            if raw_thinking is not None:
+                if not isinstance(raw_thinking, str):
+                    raise ModelProtocolError("OpenRouter reasoning must be text")
+                thinking = raw_thinking
+            else:
+                text_parts = []
+                for part in state:
+                    if part["format"] == "reasoning_content":
+                        text_parts.append(part["data"])
+                    elif part["format"] == "reasoning_details":
+                        for item in part["data"]:
+                            kind = item.get("type")
+                            if kind == "reasoning.text" and isinstance(item.get("text"), str):
+                                text_parts.append(item["text"])
+                            elif kind == "reasoning.summary" and isinstance(item.get("summary"), str):
+                                text_parts.append(item["summary"])
+                thinking = "\n".join(text_parts)
         if calls:
             normalized["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}} for c in calls
@@ -226,7 +242,7 @@ class CloudAPIAdapter:
             if self.provider == "openrouter":
                 for call, call_id in zip(normalized["tool_calls"], provider_call_ids, strict=True):
                     call["id"] = call_id
-        return ModelTurn(content=content, thinking="", tool_calls=tuple(calls), assistant_message=normalized)
+        return ModelTurn(content=content, thinking=thinking, tool_calls=tuple(calls), assistant_message=normalized)
 
     def _anthropic_turn(self, data: dict[str, Any], request: ChatRequest) -> ModelTurn:
         if data.get("stop_reason") == "max_tokens":

@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import base64
-from copy import deepcopy
 from collections.abc import Mapping
 from typing import Any
 
 import httpx
 
-from .models import ChatRequest, ModelConfig, ModelTurn, NativeToolCall
+from .models import (
+    ChatRequest, ModelConfig, ModelTurn, NativeToolCall,
+    reasoning_state_from_wire, reasoning_state_to_wire, working_message,
+)
 from .llamacpp_router import SingleResidentRouter, RouterModelTransitionError, wait_for_gateway_ram
 from .errors import ModelChatTimeoutError, ModelProtocolError, ModelRequestError
 from .stream_diagnostics import stream_completion
@@ -127,14 +129,9 @@ class LlamaCppAdapter:
         assistant: dict[str, Any] = {
             "role": "assistant", "content": content, "_provider_state_source": source,
         }
-        if thinking:
-            assistant["thinking"] = thinking
-            assistant["reasoning_content"] = thinking
-        details = msg.get("reasoning_details")
-        if details is not None:
-            if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
-                raise ModelProtocolError("llama.cpp reasoning_details must be an array of objects")
-            assistant["reasoning_details"] = deepcopy(details)
+        state = reasoning_state_from_wire(msg)
+        if state:
+            assistant["reasoning_state"] = state
         if calls:
             assistant["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}}
@@ -159,12 +156,12 @@ def _openai_message(
     message: Mapping[str, Any], *, provider_state_source: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Serialize a MAI message, forwarding opaque state only to its original model."""
-    result = dict(message)
+    result = working_message(message)
     message_source = result.pop("_provider_state_source", None)
+    state = result.pop("reasoning_state", None)
     same_source = provider_state_source is not None and message_source == provider_state_source
-    if not same_source:
-        result.pop("reasoning_details", None)
-        result.pop("reasoning_content", None)
+    if same_source and state is not None:
+        result.update(reasoning_state_to_wire(state))
     images = result.pop("images", None)
     if images:
         if result.get("role") != "user" or not isinstance(images, (list, tuple)):
@@ -224,8 +221,10 @@ def _openai_messages(
     out: list[dict[str, Any]] = []
     pending: list[tuple[str, str]] = []
     for turn_index, original in enumerate(messages):
-        message = dict(original)
-        if message.get("role") == "tool":
+        if original.get("role") == "tool":
+            message = working_message(original)
+            message.pop("reasoning_state", None)
+            message.pop("_provider_state_source", None)
             tool_name = message.pop("tool_name", None)
             if not pending:
                 raise ModelProtocolError("tool result without preceding assistant tool call")
@@ -235,8 +234,7 @@ def _openai_messages(
             message["tool_call_id"] = call_id
             out.append(message)
             continue
-        normalized = _openai_message(message, provider_state_source=provider_state_source)
-        normalized.pop("thinking", None)
+        normalized = _openai_message(original, provider_state_source=provider_state_source)
         if normalized.get("tool_calls"):
             batch_ids: set[str] = set()
             for index, tool_call in enumerate(normalized["tool_calls"]):

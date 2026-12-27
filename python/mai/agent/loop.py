@@ -11,7 +11,10 @@ from typing import Any, Callable, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..llm.models import ChatRequest, Message, ModelTurn, NativeToolCall, ThinkSetting
+from ..llm.models import (
+    ChatRequest, Message, ModelTurn, NativeToolCall, ThinkSetting,
+    conversation_message, working_message,
+)
 from ..llm.errors import ReasoningLoopDetected
 from ..tools.registry import ToolArgumentsError, ToolRegistry, UnknownToolError
 from ..tools.tool_manual import ToolManualInput, _tool_manual_schema, _insert_tool_catalog
@@ -139,7 +142,6 @@ class AgentRunFailure(AgentRuntimeError):
 @dataclass(frozen=True, slots=True)
 class AgentRunResult:
     content: str
-    thinking: str
     messages: tuple[Message, ...]
     tool_executions: tuple[ToolExecution, ...]
     model_rounds: int
@@ -181,7 +183,7 @@ class AgentLoop:
         on_verification_rejection: VerificationRejectionObserver | None = None,
         on_verification_audit: VerificationAuditObserver | None = None,
     ) -> AgentRunResult:
-        history: list[Message] = [dict(message) for message in messages]
+        history: list[Message] = [conversation_message(message) for message in messages]
         executions: list[ToolExecution] = []
         if self.registry.has("tool_manual"):
             raise ValueError("tool_manual is reserved for native lazy tool activation")
@@ -412,7 +414,7 @@ class AgentLoop:
                 pending_history_compactions.clear()
                 if on_model_turn is not None:
                     on_model_turn(round_number, turn)
-                history.append(dict(turn.assistant_message))
+                history.append(working_message(turn.assistant_message))
 
                 if not turn.tool_calls:
                     # Some side-effecting native tools require a real invocation
@@ -487,7 +489,7 @@ class AgentLoop:
                         pending_verification_candidate = turn.content
                         verification = await self.final_verifier.verify(
                             candidate=turn.content,
-                            messages=[message for index, message in enumerate(history) if index not in rejected_final_indices and index not in rejection_feedback_indices],
+                            messages=[conversation_message(message) for index, message in enumerate(history) if index not in rejected_final_indices and index not in rejection_feedback_indices],
                             # executions starts empty for this run and contains only tool calls
                             # after the current user input, across any correction rounds.
                             # Never pull tool results from prior conversation history.
@@ -598,11 +600,10 @@ class AgentLoop:
                         del history[history_index]
                     return AgentRunResult(
                         content=turn.content,
-                        thinking=turn.thinking,
-                        messages=tuple(history),
+                        messages=tuple(conversation_message(message) for message in history),
                         tool_executions=tuple(executions),
                         model_rounds=round_number,
-                        final_turn=turn,
+                        final_turn=replace(turn, thinking="", assistant_message=conversation_message(turn.assistant_message)),
                         final_verification=verification if self.final_verifier is not None else None,
                     )
 
@@ -734,7 +735,7 @@ class AgentLoop:
             raise AgentRunFailure(
                 exc,
                 context=AgentFailureContext(
-                    messages=tuple(history),
+                    messages=tuple(conversation_message(message) for message in history),
                     tool_executions=tuple(executions),
                     model_rounds=round_number,
                     last_rejected_draft=(
