@@ -583,9 +583,10 @@
       if (!Number.isFinite(config.silence_seconds) || config.silence_seconds < 1 || config.silence_seconds > 120) {
         throw new Error('Invalid VOICE_SILENCE_SECONDS setting.');
       }
+      if (!voiceMode || revision !== modeRevision) return;
+      showEnrollment(config.local_voice_profile);
       let webSpeechStartupError = null;
       if (!enrolling && config.stt_provider === 'web_speech') {
-        enroll.hidden = true;
         if (!voiceMode || revision !== modeRevision) return;
         try {
           startWebSpeech(config, revision);
@@ -603,7 +604,6 @@
           profile.enrollment_min_speech_seconds <= 0) {
         throw new Error('Invalid local voice profile configuration.');
       }
-      showEnrollment(profile);
       if (!enrolling && !profile.enrolled) {
         setVoiceMode(false);
         setStatus('Local STT requires a voice profile. Press Enroll voice to register.', true);
@@ -696,7 +696,7 @@
     try {
       const config = await request('/voice/config');
       if (state.token !== token || voiceMode) return;
-      if (config.stt_provider === 'local') showEnrollment(config.local_voice_profile);
+      showEnrollment(config.local_voice_profile);
     } catch (error) {
       if (state.token === token) console.warn('Voice profile status unavailable:', error);
     }
