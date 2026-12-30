@@ -256,6 +256,10 @@
     syncSingleSendControl();
   }
 
+  function isAuthInvalid(response) {
+    return response.status === 401 && response.headers.get('X-MAI-Auth-Invalid') === '1';
+  }
+
   function showExpiredLogin() {
     sessionStorage.removeItem('MAI:auth-token');
     if (typeof state === 'object' && state) state.token = null;
@@ -347,7 +351,7 @@
     try {
       const {response, data} = await readSnapshot(`/session/${encodeURIComponent(state.sessionId || 'default')}`, signal);
       if (token !== state.token || signal?.aborted) return;
-      if (response.status === 401) {
+      if (isAuthInvalid(response)) {
         showExpiredLogin();
         return;
       }
@@ -392,7 +396,7 @@
       }
 
       setSyncStatus();
-      if (res.status === 401) return res;
+      if (isAuthInvalid(res)) return res;
       if (res.status === 404) {
         localStorage.removeItem(storageKey);
         return jsonResponse({detail: 'Chat job not found.'}, 410);
@@ -505,7 +509,7 @@
     const token = state.token;
     const {response, data} = await readSnapshot('/chat/jobs/active', signal);
     if (token !== state.token || signal?.aborted) return null;
-    if (response.status === 401) {
+    if (isAuthInvalid(response)) {
       showExpiredLogin();
       return null;
     }
@@ -581,7 +585,7 @@
       const response = await pollJob(recoveredJobId);
       const data = await response.json().catch(() => ({}));
 
-      if (response.status === 401) {
+      if (isAuthInvalid(response) && recoveryToken === state.token) {
         pending?.row?.remove();
         showExpiredLogin();
         return;
@@ -601,8 +605,8 @@
         } else if (typeof addMessage === 'function') {
           pending = addMessage('mai', data.answer || '', [], null, false);
         }
-        if (pending) scrollToAnswerStart(pending);
         document.dispatchEvent(new CustomEvent('mai:answer-complete', {detail: {text: data.answer || ''}}));
+        if (pending) scrollToAnswerStart(pending);
         renderedHistorySignature = null;
       } else if (pending) {
         pending.bubble.classList.add('error');
