@@ -570,6 +570,7 @@
       }
       if (pending?.row) pending.row.dataset.chatJobId = recoveredJobId;
       setCurrentJob(recoveredJobId);
+      document.dispatchEvent(new CustomEvent('mai:chat-started', {detail:{}}));
       setLiveProgressWrap(pending?.wrap || latestMaiWrap());
       const response = await pollJob(recoveredJobId);
       const data = await response.json().catch(() => ({}));
@@ -610,7 +611,10 @@
       if (!readController.signal.aborted) reportSyncFailure('Chat recovery connection failed', error);
     } finally {
       if (recoveryReadController === readController) recoveryReadController = null;
-      if (recoveredJobId && currentSubmissionJobId === recoveredJobId) setCurrentJob(null);
+      if (recoveredJobId && currentSubmissionJobId === recoveredJobId) {
+        setCurrentJob(null);
+        if (!foregroundStarted()) document.dispatchEvent(new CustomEvent('mai:chat-idle', {detail:{}}));
+      }
       recovering = false;
       // 일반 복귀에는 기록을 한 번만 조회한다. 실제 작업 완료 후에만 다시 동기화한다.
       if (recoveredJobId && !foregroundStarted() && !currentSubmissionJobId) {

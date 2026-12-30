@@ -33,7 +33,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
         setAttribute(k, v) { this.attrs[k] = v; },
         dispatchEvent() {},
         addEventListener(key, cb) { this.handlers[key] = cb; },
-        requestSubmit() { sent++; },
+        requestSubmit() { sent++; chatBusy = true; listeners['mai:chat-started'](); },
       });
     }
     return nodes.get(id);
@@ -181,9 +181,22 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     recognitions[0].onend();
     await flush();
     assert.equal(sent, 1);
-    assert.equal(microphoneStarts, 1, 'Web Speech opens an enrolled-speaker monitor after submitting');
+    assert.equal(microphoneStarts, 0, 'Web Speech must not open a monitor during work');
+    assert.equal(recognitions.length, 1);
+    assert.match(elt('upload-status').textContent, /Working.*paused/);
+    elt('mic-btn').handlers.click();
+    elt('mic-btn').handlers.click();
+    await flush();
+    assert.equal(microphoneStarts, 0, 'Toggling the microphone cannot bypass the work gate');
+    assert.equal(recognitions.length, 1);
     elt('msg-input').value = '';
+    chatBusy = false;
     listeners['mai:answer-complete']({detail: {text: '첫 답변'}});
+    await flush();
+    assert.equal(microphoneStarts, 0, 'A queued TTS answer is not yet speaking');
+    utterances.at(-1).onstart();
+    await flush();
+    assert.equal(microphoneStarts, 1, 'Only actual TTS start opens a verified monitor');
     const before = cancelledSpeech;
     await feedSeconds(contexts[0], 3, 'other');
     assert.equal(cancelledSpeech, before);
@@ -191,10 +204,14 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(cancelledSpeech, before + 1);
     await feedSeconds(contexts[0], 6);
     assert.equal(sent, 2);
-    assert.equal(microphoneStarts, 2);
+    assert.equal(microphoneStarts, 1, 'Barge-in submission pauses input until the next answer');
     assert.deepEqual(recordingLengths, [3 * sampleRate]);
     elt('msg-input').value = '';
+    chatBusy = false;
     listeners['mai:answer-complete']({detail: {text: '새 답변'}});
+    utterances.at(-1).onstart();
+    await flush();
+    assert.equal(microphoneStarts, 2);
     utterances.at(-1).onend();
     await flush();
     assert.equal(recognitions.length, 2, 'Normal Web Speech resumes when TTS finishes');
@@ -207,10 +224,19 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     await feedSeconds(contexts[0], 3, true);
     await feedSeconds(contexts[0], 6);
     assert.equal(sent, 1);
-    assert.equal(microphoneStarts, 2, 'Resume recording before the agent answers');
+    assert.equal(microphoneStarts, 1, 'No microphone re-open while the local agent works');
+    await feedSeconds(contexts[0], 8, true);
+    assert.equal(sent, 1, 'Late audio during work cannot submit another request');
+    assert.equal(transcribed, 1);
     elt('msg-input').value = '';
+    chatBusy = false;
     listeners['mai:answer-complete']({detail: {text: '긴 답변'}});
     assert.equal(utterances.length, 1);
+    await flush();
+    assert.equal(microphoneStarts, 1, 'No local capture until actual TTS starts');
+    utterances[0].onstart();
+    await flush();
+    assert.equal(microphoneStarts, 2);
     const before = cancelledSpeech;
     await feedSeconds(contexts[1], 3, 'other');
     assert.equal(cancelledSpeech, before, 'Reject another speaker without cancelling TTS');
@@ -220,12 +246,15 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     listeners['mai:answer-complete']({detail: {text: '늦게 도착한 이전 답변'}});
     assert.equal(utterances.length, 1, 'A stale answer cannot speak over a verified utterance');
     utterances[0].onend();
-    chatBusy = true;
     await feedSeconds(contexts[1], 6);
-    assert.equal(sent, 2, 'Verified voice can replace a busy chat via its normal form');
+    assert.equal(sent, 2, 'Verified voice during TTS is submitted through the normal form');
     assert.deepEqual(recordingLengths, [3 * sampleRate, 3 * sampleRate]);
-    assert.equal(microphoneStarts, 3);
+    assert.equal(microphoneStarts, 2, 'New work pauses even after barge-in');
+    chatBusy = false;
     elt('msg-input').value = '보존해야 할 작성 중인 메시지';
+    listeners['mai:chat-idle']();
+    await flush();
+    assert.equal(microphoneStarts, 3, 'Terminal failure or cancellation without TTS resumes listening');
     await feedSeconds(contexts[2], 3, true);
     await feedSeconds(contexts[2], 6);
     assert.equal(sent, 2, 'An existing draft must not be overwritten');
@@ -290,6 +319,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(transcribed, 2);
     assert.equal(sent, 1);
     assert.equal(elt('msg-input').value, '인식 성공');
+    chatBusy = false;
     listeners['mai:answer-complete']({detail: {text: '반가워요'}});
     await flush();
     assert.equal(microphoneStarts, 3, 'Unavailable TTS must resume local capture');
