@@ -61,6 +61,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
       }};
     }
   };
+  sandbox.document.hidden = false;
   vm.runInNewContext(source, sandbox);
   const flush = async () => {for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));};
   // Manual TTS is independent: microphone stays inactive and no STT request is sent.
@@ -134,5 +135,39 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   element('mic-btn').handlers.click();
   await flush();
   assert.equal(element('tts-toggle-btn').title, 'Mute voice output', 'mic on re-enables TTS');
-  console.log('PASS: STT/TTS independent; mic off-to-on enables TTS and retry never toggles it');
+  const setHidden = hidden => {
+    sandbox.document.hidden = hidden;
+    listeners.visibilitychange();
+  };
+  const first = recognitions.at(-1);
+  const staleEnd = first.onend;
+  const staleError = first.onerror;
+  setHidden(true);
+  assert.equal(first.aborted, true, 'Hidden tab stops the old recognizer');
+  assert.equal(element('mic-btn').title, 'Stop listening', 'Mic preference remains on');
+  staleEnd();
+  staleError({error: 'aborted'});
+  await flush();
+  assert.equal(recognitions.at(-1), first, 'Do not restart in the background');
+  assert.equal(sent, 4, 'Do not submit stale recognition');
+  setHidden(false);
+  await flush();
+  assert.notEqual(recognitions.at(-1), first, 'Foreground reopens Web Speech');
+  const countBeforeWait = recognitions.length;
+  submitVoiceTurn();
+  setHidden(true);
+  setHidden(false);
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait, 'No unverified interruption while waiting for answer');
+  synthesisError = null;
+  completeAnswer();
+  utterances.at(-1).onend();
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait + 1);
+  setHidden(true);
+  element('mic-btn').handlers.click();
+  setHidden(false);
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait + 1, 'Manual off remains off on return');
+  console.log('PASS: STT/TTS independence, tab recovery, and no stale recognition');
 })().catch(error => {console.error(error); process.exitCode = 1;});

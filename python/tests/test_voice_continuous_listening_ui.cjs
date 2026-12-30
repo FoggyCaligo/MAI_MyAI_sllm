@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'mai/app/static/voice-input.js'), 'utf8');
 
-async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false, bargeIn = false, webBargeIn = false}) {
+async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false, bargeIn = false, webBargeIn = false, tabResume = false, slowBacklog = false}) {
   const nodes = new Map();
   const listeners = {};
   const contexts = [];
@@ -15,11 +15,13 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     constructor() {recognitions.push(this);}
     start() {}
     stop() {}
-    abort() {}
+    abort() {this.aborted = true;}
   }
   let cancelledSpeech = 0, chatBusy = false;
   const sampleRate = 8000;
   let resolveFirstChunk;
+  let releaseActivity;
+  let blockActivity = slowBacklog || tabResume;
   let sent = 0, transcribed = 0, microphoneStarts = 0, enrolled = !needsEnrollment, profileCount = needsEnrollment ? 0 : 1, enrollCalls = 0;
   const elt = id => {
     if (!nodes.has(id)) {
@@ -54,7 +56,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async close() {}
   }
   const sandbox = {
-    document: {getElementById: elt, addEventListener(name, callback) {listeners[name] = callback;}, createElement() {return {set innerHTML(value) {this.textContent = value;}, querySelectorAll() {return [];}};}},
+    document: {hidden: false, getElementById: elt, addEventListener(name, callback) {listeners[name] = callback;}, createElement() {return {set innerHTML(value) {this.textContent = value;}, querySelectorAll() {return [];}};}},
     window: bargeIn || webBargeIn ? {SpeechRecognition, speechSynthesis: {cancel() {cancelledSpeech++;}, speak(value) {utterances.push(value);}}} : {},
     setTimeout, clearTimeout,
     SpeechSynthesisUtterance: class {}, renderMarkdown: text => text,
@@ -79,6 +81,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
           speech_end_seconds: last < 0 ? null : (last + 1) / sampleRate,
         };
       } else if (url === '/voice/speaker-activity') {
+        if (blockActivity) await new Promise(resolve => {releaseActivity = resolve;});
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length <= 2 * sampleRate, 'Speaker activity uses a bounded context window');
         const segments = [];
@@ -183,26 +186,71 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(sent, 1);
     assert.equal(microphoneStarts, 1, 'Web Speech opens an enrolled-speaker monitor after submitting');
     elt('msg-input').value = '';
+    sandbox.document.hidden = true;
+    listeners.visibilitychange();
+    assert.equal(elt('mic-btn').classList.active, true);
+    sandbox.document.hidden = false;
+    listeners.visibilitychange();
+    await flush();
+    assert.equal(microphoneStarts, 2, 'Foreground restores verified monitor during agent work');
+    assert.equal(recognitions.length, 1, 'Must not switch to unverified Web Speech while busy');
+    const restoredMonitor = contexts.at(-1);
     listeners['mai:answer-complete']({detail: {text: '첫 답변'}});
     const before = cancelledSpeech;
-    await feedSeconds(contexts[0], 3, 'other');
+    await feedSeconds(restoredMonitor, 3, 'other');
     assert.equal(cancelledSpeech, before);
-    await feedSeconds(contexts[0], 3, true);
+    await feedSeconds(restoredMonitor, 3, true);
     assert.equal(cancelledSpeech, before + 1);
-    await feedSeconds(contexts[0], 6);
+    await feedSeconds(restoredMonitor, 6);
     assert.equal(sent, 2);
-    assert.equal(microphoneStarts, 2);
+    assert.equal(microphoneStarts, 3);
     assert.deepEqual(recordingLengths, [3 * sampleRate]);
     elt('msg-input').value = '';
     listeners['mai:answer-complete']({detail: {text: '새 답변'}});
     utterances.at(-1).onend();
     await flush();
     assert.equal(recognitions.length, 2, 'Normal Web Speech resumes when TTS finishes');
-    assert.equal(microphoneStarts, 2);
+    assert.equal(microphoneStarts, 3);
     elt('mic-btn').handlers.click();
     return;
   }
   assert.equal(microphoneStarts, 1);
+  if (tabResume || slowBacklog) {
+    const old = contexts[0];
+    feed(old, 2, true);
+    await flush();
+    assert.equal(typeof releaseActivity, 'function');
+    const releaseOld = releaseActivity;
+    if (tabResume) {
+      sandbox.document.hidden = true;
+      listeners.visibilitychange();
+      feed(old, 35, true);
+      assert.equal(elt('mic-btn').classList.active, true, 'Background must not disable mic preference');
+      assert.equal(microphoneStarts, 1, 'No new background capture');
+      sandbox.document.hidden = false;
+      listeners.visibilitychange();
+    } else {
+      feed(old, 31, true);
+    }
+    blockActivity = false;
+    releaseOld();
+    await flush();
+    assert.equal(microphoneStarts, 2, 'Recover to a new capture without clicking mic');
+    assert.equal(elt('mic-btn').classList.active, true);
+    assert.equal(sent, 0, 'Discard old speech and callbacks');
+    await feedSeconds(contexts[1], 3, true);
+    await feedSeconds(contexts[1], 6);
+    assert.equal(sent, 1, 'New verified speech submits after recovery');
+    assert.deepEqual(recordingLengths, [3 * sampleRate]);
+    sandbox.document.hidden = true;
+    listeners.visibilitychange();
+    listeners['mai:session-ended']();
+    sandbox.document.hidden = false;
+    listeners.visibilitychange();
+    await flush();
+    assert.equal(elt('mic-btn').classList.active, false, 'Logout must cancel recovery');
+    return;
+  }
   if (bargeIn) {
     await feedSeconds(contexts[0], 3, true);
     await feedSeconds(contexts[0], 6);
@@ -307,6 +355,8 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   await scenario({otherSpeaker: true});
   await scenario({bargeIn: true});
   await scenario({webBargeIn: true});
+  await scenario({tabResume: true});
+  await scenario({slowBacklog: true});
   await scenario({longSpeech: true});
   await scenario({longSpeech: true, failSecond: true});
   await scenario({longSpeech: true, stopWhileTranscribing: true});
