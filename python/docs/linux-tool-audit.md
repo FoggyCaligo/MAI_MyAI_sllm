@@ -1,6 +1,6 @@
 # Linux 도구·런타임 점검
 
-**대상:** Ubuntu 24.04 x86-64 · llama.cpp · Bash. **판정:** 코드 경로 확인 / Linux 실기기 종단간 검증 미확인.
+**대상:** Ubuntu 24.04 x86-64 · Bash (일반 모드: llama.cpp, Lite: 클라우드 모델). **판정:** 코드 경로 확인 / Linux 실기기 종단간 검증 미확인.
 
 이전 점검 기록: [.old/linux-tool-audit.md](.old/linux-tool-audit.md). 설치 안내: [setup.md](../setup.md).
 
@@ -45,6 +45,8 @@ python3 portable/check-linux-gpu.py --require
 | 웹 UI | `http://127.0.0.1:8000`에서 로그인 | 서버 로그·브라우저 접근 |
 
 Linux 실행기는 `portable/start-portable-llamacpp-linux.sh`. 모델 카탈로그를 기반으로 `--models-preset`, `--models-max 1` 사용. Main·Verifier·기억 추출에 선택된 **동일 GGUF** 적용.
+
+Lite 전용 설치·점검은 `./mai.sh setup --lite`, `./mai.sh check --lite`, `./start.sh --lite`를 사용한다. GPU 검사, GGUF 검사 및 llama.cpp 실행은 필요 없으며 Python/Chromium, API 연결과 웹 UI 로그인은 검증한다.
 
 ## 3. 로컬 도구 점검
 

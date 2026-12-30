@@ -1,19 +1,20 @@
 # 독립 Memory Git 저장소 연결 및 데이터 이전
 
 MAI는 개인 데이터베이스를 본체 코드 저장소와 분리한다. 기본 데이터 저장소 경로는
-프로젝트 루트의 `MAI_MEMORY/`다. 이 폴더는 별도 Git 저장소이고
+Python 프로젝트(`python/`)의 `MAI_MEMORY/`다. 이 폴더는 별도 Git 저장소이고
 MAI 본체의 `.gitignore`로 추적하지 않는다.
 
 ## 안전 수칙
 
 - **MAI와 원격 워커 등 관련 프로그램을 종료한 상태**에서 기존 데이터 이전 및 Git 커밋을 수행한다.
 - Memory 저장소는 개인 대화·장기기억·로그 등 민감한 정보를 포함할 수 있다. 공개 저장소로 전환하거나 민감한 로그를 공유하지 않는다. 비공개 Git 저장소도 데이터 암호화를 대체하지 않는다.
+- 음성 프로필은 기본 `MAI_MEMORY/voice_profiles/`의 계정별 NPZ 등록 파일과 추가 프로필 폴더에 저장된다. 생체 특징이므로 민감 데이터로 취급한다. 폴더 전체를 비공개로 보관하고 외부 업로드하지 않는다.
 - SQLite의 `-wal`, `-shm` 임시 파일을 Git으로 커밋하지 않는다. 서버가 종료된 상태에서 일관된 SQLite 백업본을 관리한다.
 - **기존 `data/`의 DB나 Memory 저장소에 이미 존재하는 DB를 자동 삭제/덮어쓰기 하지 않는다.** 모든 충돌은 직접 검토한다.
 
 ## 1. Memory 저장소 복제 또는 기존 체크아웃 이름 변경
 
-MAI 저장소 루트의 Git Bash에서 다음을 실행한다.
+MAI 저장소의 `python/`에서 Git Bash로 다음을 실행한다.
 
 ```bash
 git clone https://github.com/FoggyCaligo/MAI_MEMORY.git MAI_MEMORY

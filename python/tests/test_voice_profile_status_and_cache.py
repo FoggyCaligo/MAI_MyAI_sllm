@@ -26,7 +26,7 @@ def test_local_voice_config_uses_stable_profile_identity(tmp_path, monkeypatch):
     assert config["max_recording_bytes"] > 0
     assert "profile_directory" not in config
     assert "profile_path" not in config
-    assert config["local_voice_profile"] == {"enrolled": False, "enrollment_min_speech_seconds": 3.0}
+    assert config["local_voice_profile"] == {"enrolled": False, "count": 0, "max_profiles": 5, "enrollment_min_speech_seconds": 3.0}
     assert list(tmp_path.iterdir()) == []
     service._profile_path("stable-owner").touch()
     config = asyncio.run(server.voice_config(authorization="Bearer owner-token"))

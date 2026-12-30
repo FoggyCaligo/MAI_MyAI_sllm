@@ -53,6 +53,29 @@
   let starting = false;
   let modeRevision = 0;
   let webRecognition = null;
+  let enrollmentFull = false;
+
+  function showEnrollment(profile) {
+    if (typeof profile?.enrolled !== 'boolean') throw new Error('Invalid local voice profile configuration.');
+    // Older running server versions only support one registration.
+    if (profile.count === undefined && profile.max_profiles === undefined) {
+      enroll.hidden = profile.enrolled;
+      enrollmentFull = profile.enrolled;
+    } else {
+      const count = profile.count, maximum = profile.max_profiles;
+      if (!Number.isSafeInteger(count) || !Number.isSafeInteger(maximum) ||
+          count < 0 || maximum < 1 || count > maximum || profile.enrolled !== (count > 0)) {
+        throw new Error('Invalid voice profile count.');
+      }
+      enroll.hidden = false;
+      enrollmentFull = count >= maximum;
+      enroll.textContent = count === 0 ? 'Enroll voice' : `Add voice (${count}/${maximum})`;
+      enroll.title = enrollmentFull ? 'Voice profile limit reached' : 'Add another sample of your own voice';
+      enroll.setAttribute('aria-label', enroll.title);
+    }
+    enroll.disabled = enrollmentFull || voiceMode;
+  }
+
 
   function stopTts() {
     currentUtterance = null;
@@ -61,6 +84,7 @@
 
   function setVoiceMode(enabled) {
     voiceMode = enabled;
+    enroll.disabled = enabled || enrollmentFull;
     mic.classList.toggle('active', enabled);
     mic.setAttribute('aria-pressed', String(enabled));
     mic.title = enabled ? 'Stop listening' : 'Start listening';
@@ -327,9 +351,7 @@
     }
   }
 
-  function queueTranscription(capture, end) {
-    const samples = readSamples(capture, capture.chunkStart, end);
-    capture.chunkStart = end;
+  function queueTranscription(capture, samples) {
     const {signal} = capture.controller;
     capture.transcription = capture.transcription.then(async () => {
       if (signal.aborted || capture.transcriptionError) return;
@@ -348,6 +370,97 @@
         if (active === capture) void finish();
       }
     });
+  }
+
+  function takeVerifiedSamples(capture, count) {
+    const samples = new Float32Array(count);
+    let offset = 0;
+    while (offset < count) {
+      const part = capture.verifiedParts[0];
+      const size = Math.min(part.length, count - offset);
+      samples.set(part.subarray(0, size), offset);
+      if (size === part.length) capture.verifiedParts.shift();
+      else capture.verifiedParts[0] = part.subarray(size);
+      offset += size;
+    }
+    capture.verifiedCount -= count;
+    return samples;
+  }
+
+  async function checkSpeakerActivity(capture) {
+    if (capture.checking || active !== capture) return;
+    capture.checking = true;
+    try {
+      const {sampleRate, speakerContextSamples} = capture;
+      // One-second cores with a half-second on each side for the VAD and
+      // speaker model. Only the core is committed; overlap is never duplicated.
+      while (active === capture &&
+          capture.sampleCount >= capture.checkedThrough + sampleRate + speakerContextSamples) {
+        const coreStart = capture.checkedThrough;
+        const coreEnd = coreStart + sampleRate;
+        const windowStart = Math.max(capture.bufferStart, coreStart - speakerContextSamples);
+        const windowEnd = coreEnd + speakerContextSamples;
+        const body = new FormData();
+        body.append('file', toWave(readSamples(capture, windowStart, windowEnd), sampleRate), 'activity.wav');
+        const result = await request('/voice/speaker-activity', {method: 'POST', body, signal: capture.controller.signal});
+        if (active !== capture) return;
+        if (!Array.isArray(result.segments) || !Number.isSafeInteger(result.rejected_segments) || result.rejected_segments < 0) {
+          throw new Error('Invalid speaker activity response.');
+        }
+        let previous = windowStart;
+        let matchedCore = false;
+        // Validate the whole response before collecting any PCM.
+        const accepted = [];
+        for (const item of result.segments) {
+          const first = item.start_seconds, last = item.end_seconds;
+          if (!Number.isFinite(first) || !Number.isFinite(last) || first < 0 || first >= last ||
+              last * sampleRate > windowEnd - windowStart + 1) {
+            throw new Error('Invalid speaker activity interval.');
+          }
+          const start = windowStart + Math.round(first * sampleRate);
+          const end = Math.min(windowEnd, windowStart + Math.round(last * sampleRate));
+          if (start < previous) throw new Error('Overlapping speaker activity intervals.');
+          previous = end;
+          const left = Math.max(coreStart, start), right = Math.min(coreEnd, end);
+          if (right > left) accepted.push([left, right]);
+        }
+        for (const [left, right] of accepted) {
+          matchedCore = true;
+          // Preserve a little natural gap between disjoint verified regions,
+          // but never preserve the rejected speaker's actual samples.
+          if (capture.lastSpeechEnd !== null && left > capture.lastSpeechEnd) {
+            const gap = Math.min(left - capture.lastSpeechEnd, Math.round(sampleRate * 0.15));
+            capture.verifiedParts.push(new Float32Array(gap));
+            capture.verifiedCount += gap;
+          }
+          capture.verifiedParts.push(readSamples(capture, left, right));
+          capture.verifiedCount += right - left;
+          capture.lastSpeechEnd = right;
+        }
+        capture.checkedThrough = coreEnd;
+        discardSamplesBefore(capture, Math.max(capture.bufferStart, coreEnd - speakerContextSamples));
+        if (matchedCore) setStatus('Listening · verified voice detected');
+        else if (result.rejected_segments > 0) setStatus('Other or unverified voice ignored · listening…', true);
+        while (capture.verifiedCount > capture.chunkSamples) {
+          const count = Math.min(capture.chunkSamples, capture.verifiedCount - capture.chunkTailSamples);
+          queueTranscription(capture, takeVerifiedSamples(capture, count));
+        }
+        if (capture.lastSpeechEnd !== null && coreEnd - capture.lastSpeechEnd >= capture.silenceSamples) {
+          void finish();
+          return;
+        }
+      }
+    } catch (error) {
+      if (active === capture) {
+        // Fail closed: never fall back to arbitrary VAD. Do not lose the
+        // rejection reason, or accumulate unbounded raw audio on failures.
+        setVoiceMode(false);
+        void finish(true);
+        setStatus(`Speaker activity failed: ${error.message}. Press the microphone to retry.`, true);
+      }
+    } finally {
+      capture.checking = false;
+    }
   }
 
   async function checkSpeechEnd(capture) {
@@ -378,11 +491,6 @@
         void finish();
         return;
       }
-      while (!capture.enrolling && capture.lastSpeechEnd !== null && capture.lastSpeechEnd - capture.chunkStart > capture.chunkSamples) {
-        // Leave audio for the next chunk even if we crossed the limit by a few samples.
-        const end = Math.min(capture.chunkStart + capture.chunkSamples, capture.lastSpeechEnd - capture.chunkTailSamples);
-        queueTranscription(capture, end);
-      }
       if (capture.lastSpeechEnd !== null && windowEnd - capture.lastSpeechEnd >= capture.silenceSamples) {
         void finish();
         return;
@@ -409,6 +517,7 @@
     capture.source.disconnect();
     capture.stream.getTracks().forEach(track => track.stop());
     let retryAfterRecoverableVoiceFailure = false;
+    let retryNotice = "";
     try {
       await capture.context.close();
       if (discard || !voiceMode || revision !== modeRevision) return;
@@ -423,14 +532,14 @@
         const result = await request('/voice/enroll', {method: 'POST', body, signal: capture.controller.signal});
         if (!voiceMode || revision !== modeRevision) return;
         if (result.enrolled !== true) throw new Error('Invalid voice enrollment response.');
-        enroll.hidden = true;
+        showEnrollment(result);
         setVoiceMode(false);
         setStatus('Voice profile registered. Press the microphone to start listening.');
         return;
       }
       setStatus('Transcribing…');
-      if (!capture.transcriptionError && capture.lastSpeechEnd > capture.chunkStart) {
-        queueTranscription(capture, capture.lastSpeechEnd);
+      if (!capture.transcriptionError && capture.verifiedCount > 0) {
+        queueTranscription(capture, takeVerifiedSamples(capture, capture.verifiedCount));
       }
       await capture.transcription;
       if (!voiceMode || revision !== modeRevision) return;
@@ -446,23 +555,23 @@
       const invalidEmbedding = error.status === 422 && error.code === 'speaker_embedding_invalid';
       retryAfterRecoverableVoiceFailure = mismatch || invalidEmbedding ||
         (!capture.transcripts.length && error.status === 422 && error.code === 'insufficient_speech');
+      if (retryAfterRecoverableVoiceFailure) {
+        retryNotice = mismatch ? 'Voice profile mismatch - speak again in your normal voice.'
+          : invalidEmbedding ? 'Voice could not be verified - speak a little longer.'
+          : 'No speech recognized - please try again.';
+      }
       if (voiceMode && revision === modeRevision) {
-        setStatus(
-          retryAfterRecoverableVoiceFailure
-            ? (mismatch ? 'Voice profile mismatch · listening again…' : invalidEmbedding ? 'Voice could not be verified · speak a little longer' : 'No speech recognized · listening again…')
-            : `Speech processing failed: ${error.message}`,
-          !retryAfterRecoverableVoiceFailure,
-        );
+        setStatus(retryNotice || `Speech processing failed: ${error.message}`, true);
       }
     } finally {
       if (finishingCapture === capture) finishingCapture = null;
     }
     if (retryAfterRecoverableVoiceFailure && voiceMode && revision === modeRevision) {
-      await start();
+      await start(false, retryNotice);
     }
   }
 
-  async function start(enrolling = false) {
+  async function start(enrolling = false, retryNotice = "") {
     if (starting || active || finishingCapture || webRecognition || !voiceMode) return;
     const revision = modeRevision;
     starting = true;
@@ -494,15 +603,15 @@
           profile.enrollment_min_speech_seconds <= 0) {
         throw new Error('Invalid local voice profile configuration.');
       }
-      enroll.hidden = profile.enrolled;
+      showEnrollment(profile);
       if (!enrolling && !profile.enrolled) {
         setVoiceMode(false);
         setStatus('Local STT requires a voice profile. Press Enroll voice to register.', true);
         return;
       }
-      if (enrolling && profile.enrolled) {
+      if (enrolling && enrollmentFull) {
         setVoiceMode(false);
-        setStatus('Voice profile is already registered.', true);
+        setStatus('Voice profile limit reached.', true);
         return;
       }
       const {max_recording_seconds: maxSeconds, max_recording_bytes: maxBytes} = config;
@@ -533,6 +642,8 @@
         sampleCount: 0, bufferStart: 0, checkedThrough: 0, lastCheck: 0, checking: false,
         chunkStart: null, lastSpeechEnd: null,
         activitySamples: context.sampleRate * 8,
+        speakerContextSamples: Math.round(context.sampleRate / 2),
+        verifiedParts: [], verifiedCount: 0,
         silenceSamples: context.sampleRate * config.silence_seconds,
         chunkSamples, chunkTailSamples: Math.min(context.sampleRate, Math.floor(chunkSamples / 2)),
         controller: new AbortController(),
@@ -545,14 +656,25 @@
         const chunk = new Float32Array(pcm);
         capture.chunks.push(chunk);
         capture.sampleCount += chunk.length;
-        if (!capture.checking && capture.sampleCount - capture.lastCheck >= capture.sampleRate) {
-          capture.lastCheck = capture.sampleCount;
-          void checkSpeechEnd(capture);
+        if (!capture.enrolling && capture.sampleCount - capture.checkedThrough > 30 * capture.sampleRate) {
+          setVoiceMode(false);
+          void finish(true);
+          setStatus('Speaker activity is too slow. Press the microphone to retry.', true);
+          return;
+        }
+        if (capture.enrolling) {
+          if (!capture.checking && capture.sampleCount - capture.lastCheck >= capture.sampleRate) {
+            capture.lastCheck = capture.sampleCount;
+            void checkSpeechEnd(capture);
+          }
+        } else if (!capture.checking &&
+            capture.sampleCount >= capture.checkedThrough + capture.sampleRate + capture.speakerContextSamples) {
+          void checkSpeakerActivity(capture);
         }
       };
       setStatus(enrolling ? 'Speak for at least ' + profile.enrollment_min_speech_seconds + ' seconds, then pause.' : webSpeechStartupError
         ? `Web Speech startup failed (${webSpeechStartupError.message}); Local STT listening…`
-        : 'Listening · sends after the configured pause');
+        : retryNotice ? `${retryNotice} Listening again...` : 'Listening · sends after the configured pause', Boolean(retryNotice));
     } catch (error) {
       if (voiceMode && revision === modeRevision) setVoiceMode(false);
       setStatus(`Microphone failed: ${error.message}`, true);
@@ -561,8 +683,27 @@
     }
   }
 
+  document.addEventListener('mai:session-ended', () => {
+    setVoiceMode(false);
+    if (active) void finish(true);
+    enroll.hidden = true;
+    enrollmentFull = false;
+  });
+  document.addEventListener('mai:session-ready', async () => {
+    enroll.hidden = true;
+    if (typeof state === 'undefined' || state.role !== 'owner' || !state.token) return;
+    const token = state.token;
+    try {
+      const config = await request('/voice/config');
+      if (state.token !== token || voiceMode) return;
+      if (config.stt_provider === 'local') showEnrollment(config.local_voice_profile);
+    } catch (error) {
+      if (state.token === token) console.warn('Voice profile status unavailable:', error);
+    }
+  });
+
   enroll.addEventListener('click', () => {
-    if (voiceMode || starting || active || finishingCapture || webRecognition) return;
+    if (enrollmentFull || voiceMode || starting || active || finishingCapture || webRecognition) return;
     setVoiceMode(true);
     void start(true);
   });

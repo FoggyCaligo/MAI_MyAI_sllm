@@ -18,6 +18,7 @@ MAX_RECORDING_BYTES = 20 * 1024 * 1024
 class VoiceService:
     _PROFILE_ENCODER = "speakeronnx/wespeaker-resnet34"
     enrollment_min_speech_seconds = 3.0
+    max_profiles = 5
 
     def __init__(self) -> None:
         self.silence_seconds = float(os.environ.get("VOICE_SILENCE_SECONDS", "5"))
@@ -31,6 +32,8 @@ class VoiceService:
         self._vad = None
         self._transcriber = None
         self._vad_lock = Lock()
+        self._encoder_lock = Lock()
+        self._profile_lock = Lock()
         self._transcription_lock = Lock()
 
     def _speech_segments(self, audio):
@@ -74,8 +77,8 @@ class VoiceService:
             raise HTTPException(422, {"code": "insufficient_speech", "message": "not enough speech detected in recording"})
         return speech
 
-    def speech_bounds(self, payload: bytes) -> tuple[float | None, float | None]:
-        """Find the first and last speech boundaries in a short recording."""
+    def _activity_audio(self, payload: bytes):
+        """Decode and resample a bounded activity window."""
         import numpy as np
         from scipy.signal import resample_poly
         from math import gcd
@@ -96,18 +99,83 @@ class VoiceService:
             raise HTTPException(422, f"invalid WAV recording: {exc}") from exc
 
         divisor = gcd(rate, 16000)
-        audio = resample_poly(pcm, 16000 // divisor, rate // divisor).astype("float32")
+        return resample_poly(pcm, 16000 // divisor, rate // divisor).astype("float32")
+
+    def speech_bounds(self, payload: bytes) -> tuple[float | None, float | None]:
+        """Unfiltered activity, used only for voice enrollment."""
+        audio = self._activity_audio(payload)
         segments = self._speech_segments(audio)
         if not segments:
             return None, None
         return float(min(segment.start for segment in segments)), float(max(segment.end for segment in segments))
 
+    def speaker_activity(self, db_id: str, payload: bytes) -> dict:
+        """Return only VAD intervals matching the authenticated account.
+
+        Activity never transcribes or updates the stored voice profile. Limit
+        embedding windows to 1.5 s to reduce contamination by speaker changes.
+        A simultaneous speaker in a mono recording cannot be separated here.
+        """
+        from math import ceil
+
+        profiles = self._load_profiles(db_id)
+        audio = self._activity_audio(payload)
+        segments = self._speech_segments(audio)
+        verified = []
+        rejected = 0
+        for segment in segments:
+            start = max(0, min(len(audio), round(segment.start * 16000)))
+            end = max(start, min(len(audio), round(segment.end * 16000)))
+            if end <= start:
+                continue
+            # Split long continuous speech evenly rather than leaving a tiny
+            # terminal fragment. Short isolated words still get a chance.
+            parts = ceil((end - start) / 24000)
+            for i in range(parts):
+                left = start + (end - start) * i // parts
+                right = start + (end - start) * (i + 1) // parts
+                speech = audio[left:right]
+                try:
+                    actual = self._embedding(speech)
+                except HTTPException as exc:
+                    if exc.status_code == 422 and isinstance(exc.detail, dict) and exc.detail.get("code") == "speaker_embedding_invalid":
+                        rejected += 1
+                        continue
+                    raise
+                _, matches, original_score, adapted_score = self._best_match(profiles, actual)
+                if matches:
+                    if verified and left <= verified[-1][1]:
+                        verified[-1][1] = max(right, verified[-1][1])
+                    else:
+                        verified.append([left, right])
+                else:
+                    rejected += 1
+                    _LOG.info(
+                        "MAI voice activity ignored: original=%.3f adapted=%.3f threshold=%.3f speech_seconds=%.3f",
+                        original_score, adapted_score, self.match_threshold, len(speech) / 16000,
+                    )
+        return {
+            "segments": [{"start_seconds": left / 16000, "end_seconds": right / 16000} for left, right in verified],
+            "rejected_segments": rejected,
+        }
+
     def _profile_path(self, db_id: str) -> Path:
         import hashlib
         return self.root / (hashlib.sha256(db_id.encode("utf-8")).hexdigest() + ".npz")
 
+    def _profile_paths(self, db_id: str) -> list[Path]:
+        legacy = self._profile_path(db_id)
+        # Keep the original enrollment file intact.
+        paths = [legacy] if legacy.is_file() else []
+        paths.extend(sorted(path for path in legacy.with_suffix(".profiles").glob("*.npz") if path.is_file()))
+        return paths
+
+    def profile_count(self, db_id: str) -> int:
+        with self._profile_lock:
+            return len(self._profile_paths(db_id))
+
     def enrolled(self, db_id: str) -> bool:
-        return self._profile_path(db_id).is_file()
+        return self.profile_count(db_id) > 0
 
     @staticmethod
     def _unit(vector):
@@ -119,10 +187,13 @@ class VoiceService:
         return vector / norm
 
     def _embedding(self, speech):
-        if self._encoder is None:
-            from speakeronnx import SpeakerEmbedder
-            self._encoder = SpeakerEmbedder(model="wespeaker-resnet34", providers=["CPUExecutionProvider"])
-        embedding = self._encoder.embed(speech)
+        # Whisper may run for several seconds; only the encoder itself needs
+        # serialization so speaker activity can continue during transcription.
+        with self._encoder_lock:
+            if self._encoder is None:
+                from speakeronnx import SpeakerEmbedder
+                self._encoder = SpeakerEmbedder(model="wespeaker-resnet34", providers=["CPUExecutionProvider"])
+            embedding = self._encoder.embed(speech)
         try:
             return self._unit(embedding)
         except ValueError as exc:
@@ -132,6 +203,44 @@ class VoiceService:
                 "code": "speaker_embedding_invalid",
                 "message": "speaker model did not return a valid embedding; speak a little longer",
             }) from exc
+
+    def _load_profiles(self, db_id: str):
+        import numpy as np
+
+        with self._profile_lock:
+            paths = self._profile_paths(db_id)
+            if not paths:
+                raise HTTPException(409, {"code": "profile_required", "message": "enroll a voice profile before using local voice input"})
+            profiles = []
+            for path in paths:
+                with np.load(path, allow_pickle=False) as profile:
+                    if "encoder" not in profile or str(profile["encoder"].item()) != self._PROFILE_ENCODER:
+                        raise HTTPException(409, {"code": "profile_incompatible", "message": "voice profile belongs to a different speaker model"})
+                    profiles.append((path, self._unit(profile["original"]), self._unit(profile["adapted"]), int(profile["count"])))
+            return profiles
+
+    def _match(self, original, adapted, count, actual):
+        import numpy as np
+
+        if not (actual.shape == original.shape == adapted.shape) or not 1 <= count <= 20:
+            raise ValueError("invalid stored speaker profile")
+        original_score = float(np.dot(original, actual))
+        adapted_score = float(np.dot(adapted, actual))
+        matches = (
+            np.isfinite(original_score) and np.isfinite(adapted_score)
+            and original_score >= self.match_threshold - 0.03
+            and adapted_score >= self.match_threshold
+        )
+        return matches, original_score, adapted_score
+
+    def _best_match(self, profiles, actual):
+        candidates = []
+        for profile in profiles:
+            _, original, adapted, count = profile
+            matches, original_score, adapted_score = self._match(original, adapted, count, actual)
+            candidates.append((profile, matches, original_score, adapted_score))
+        # Both threshold checks must pass for the same registration.
+        return max(candidates, key=lambda item: (item[1], min(item[2] + 0.03, item[3])))
 
     @staticmethod
     def _save_profile(path: Path, original, adapted, count: int) -> None:
@@ -144,15 +253,21 @@ class VoiceService:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def enroll(self, db_id: str, recording: bytes) -> None:
+    def enroll(self, db_id: str, recording: bytes) -> int:
+        from uuid import uuid4
+
         with self._transcription_lock:
-            path = self._profile_path(db_id)
-            if path.exists():
-                raise HTTPException(409, {"code": "profile_already_exists", "message": "voice profile already exists; replacement is not enabled"})
+            count = self.profile_count(db_id)
+            if count >= self.max_profiles:
+                raise HTTPException(409, {"code": "profile_limit_reached", "message": "maximum number of voice profiles reached"})
             speech = self._waveform(recording, minimum_seconds=self.enrollment_min_speech_seconds)
             embedding = self._embedding(speech)
-            self.root.mkdir(parents=True, exist_ok=True)
-            self._save_profile(path, embedding, embedding, 1)
+            legacy = self._profile_path(db_id)
+            path = legacy if count == 0 else legacy.with_suffix(".profiles") / (uuid4().hex + ".npz")
+            with self._profile_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._save_profile(path, embedding, embedding, 1)
+            return count + 1
 
     def _transcribe_speech(self, speech) -> str:
         if self._transcriber is None:
@@ -176,29 +291,18 @@ class VoiceService:
 
     def transcribe_verified(self, db_id: str, recording: bytes) -> str:
         """Verify the enrolled speaker before passing speech to Whisper."""
-        import numpy as np
         with self._transcription_lock:
-            path = self._profile_path(db_id)
-            if not path.is_file():
-                raise HTTPException(409, {"code": "profile_required", "message": "enroll a voice profile before using local voice input"})
+            profiles = self._load_profiles(db_id)
             speech = self._waveform(recording)
-            with np.load(path, allow_pickle=False) as profile:
-                if "encoder" not in profile or str(profile["encoder"].item()) != self._PROFILE_ENCODER:
-                    raise HTTPException(409, {"code": "profile_incompatible", "message": "voice profile belongs to a different speaker model"})
-                original = self._unit(profile["original"])
-                adapted = self._unit(profile["adapted"])
-                count = int(profile["count"])
             actual = self._embedding(speech)
-            if not (actual.shape == original.shape == adapted.shape) or not 1 <= count <= 20:
-                raise ValueError("invalid stored speaker profile")
-            original_similarity = float(np.dot(original, actual))
-            adapted_similarity = float(np.dot(adapted, actual))
-            if (
-                not np.isfinite(original_similarity)
-                or not np.isfinite(adapted_similarity)
-                or original_similarity < self.match_threshold - 0.03
-                or adapted_similarity < self.match_threshold
-            ):
+            profile, matches, original_similarity, adapted_similarity = self._best_match(profiles, actual)
+            path, original, adapted, count = profile
+            if not matches:
+                _LOG.warning(
+                    "MAI voice speaker mismatch: original=%.3f required=%.3f adapted=%.3f required=%.3f speech_seconds=%.3f",
+                    original_similarity, self.match_threshold - 0.03,
+                    adapted_similarity, self.match_threshold, len(speech) / 16000,
+                )
                 raise HTTPException(403, {"code": "speaker_mismatch", "message": "speaker verification failed"})
 
             text = self._transcribe_speech(speech)
@@ -206,5 +310,6 @@ class VoiceService:
             sample_weight = 1.0 / min(count + 1, 20)
             adjusted = self._unit((1 - sample_weight) * adapted + sample_weight * actual)
             combined = self._unit(0.5 * original + 0.5 * adjusted)
-            self._save_profile(path, original, combined, min(count + 1, 20))
+            with self._profile_lock:
+                self._save_profile(path, original, combined, min(count + 1, 20))
             return text

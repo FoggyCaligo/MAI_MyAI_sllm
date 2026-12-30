@@ -1,6 +1,6 @@
 # llama.cpp GGUF 모델 탐색·선택
 
-**현재 백엔드:** llama.cpp 전용. 모델 추가·기본 경로 변경: [설치 안내](../setup.md).
+**범위:** 일반 모드의 로컬 llama.cpp 모델. Lite는 GGUF 탐색과 로컬 모델 조회를 생략한다. 명시적 클라우드 모델은 [별도 안내](cloud-model-providers.md)를 따른다. 모델 추가·기본 경로 변경: [설치 안내](../setup.md).
 
 ## 모델 목록과 기본값
 
@@ -99,7 +99,7 @@ LLAMACPP_REASONING_PRESERVE: false
 
 **동일 GGUF를 계속 사용할 때는 강제 언로드·재로드하지 않는다.** Main과 Verifier는 같은 모델 가중치를 사용하되 프롬프트·검증 계약은 분리된다. 이미지 첨부는 선택한 모델 폴더에 mmproj가 연결된 경우에만 전달한다. 다른 폴더의 mmproj를 대신 연결하지 않으며 실제 호환성은 llama.cpp에서 검증한다.
 
-**시간 제한:** `MODEL_REQUEST_TIMEOUT_SECONDS: 300`은 각 모델 API 요청의 기본 제한이다. 요청 전체, 도구 실행 또는 GAIA 문제별 제한과 혼동하지 않는다. Verifier는 배포 설정 `MAI_VERIFIER_ENABLED: false`에서 기본적으로 꺼져 있다.
+**시간 제한:** `MODEL_REQUEST_TIMEOUT_SECONDS: 500`은 각 모델 API 요청의 기본 제한이다. 요청 전체, 도구 실행 또는 GAIA 문제별 제한과 혼동하지 않는다. Verifier는 배포 설정 `MAI_VERIFIER_ENABLED: false`에서 기본적으로 꺼져 있다.
 
 ## 검증
 

@@ -21,7 +21,7 @@ document_read(path="/home/owner/notes.txt")
 
 Workspace 전환 지원 범위는 파일 읽기·쓰기, 코드 구조 조회·편집, 구조화 문서 편집과 터미널다. 웹 검색·시장 정보와 브라우저는 호스트 전용으로 유지된다.
 
-`memory_search`, `tool_result_read`, `file_download_link`는 MAI 서버의 저장소·권한·토큰 상태에 종속되어 원격화되지 않는다. Ollama 전용 원격 `image_analyze` 도구는 폐기됐다. 메인 모델 이미지 입력은 MAI 서버에 전달된 첨부에 대한 llama.cpp 직접 입력이다.
+`memory_search`, `tool_result_read`, `file_download_link`는 MAI 서버의 저장소·권한·토큰 상태에 종속되어 원격화되지 않는다. Ollama 전용 원격 `image_analyze` 도구는 폐기됐다. 메인 모델 이미지 입력은 지원되는 선택 모델에 대한 직접 입력 경로에 따른다. 로컬에서는 llama.cpp의 해당 projector 필요. Lite/클라우드 사용은 원격 워커의 실행 대상과 별개다.
 
 `terminal_run`은 `shell`을 생략하면 Bash를 사용한다. Windows는 Git Bash, Linux는 Bash다. Windows 전용 명령은 `shell=cmd` 또는 `shell=powershell`을 명시한다. Windows 원격 노트북에는 Git for Windows가 설치되어 있어야 하며 설치 경로를 못 찾으면 오류를 반환한다. 지원하지 않는 셸 조합은 문법을 암묵적으로 변경하지 않고 오류로 반환한다. 체험 계정은 기존 읽기·파일 범위 제한을 유지한다.
 
@@ -43,7 +43,7 @@ Windows·Linux 실기기에서 원격 워커의 종단간 정상 작동을 모�
 
 ## 원격 도구 타임아웃
 
-현재 `mai/remote/python_worker.py`의 원격 워커 등록은 파일·코드 작업의 120초 기준을 2배인 240초로 확장한다. 웹·시장 정보 도구의 원격 등록 한도는 120초다. 브라우저 도구는 최초 등록에서 2배, 원격 재등록에서 또 2배가 적용된다. Owner 로컬 도구도 `register_routed_service_tools`에서 브라우저 기본 한도의 2배로 등록되므로 **Owner 로컬 대비 원격은 2배**다. 터미널 핸들러에는 `240 * 2 = 480초`를 명시한다. `terminal_run` 정의의 타임아웃 값은 `None`이므로 원격 재등록에서 추가 배수를 적용하지 않는다. 서버 원격 결과 대기 상한은 **600초**다. 세션 연결·유휴 기간과는 별개이고, 오류를 로컬 실행으로 대체하지 않는다. 도구별 시간 제한은 `register_local_pc_tools`와 워커의 `REMOTE_TOOL_TIMEOUT_MULTIPLIER`를 함께 확인해야 한다.
+현재 `mai/remote/python_worker.py`의 원격 워커 등록은 파일·코드 작업의 120초 기준을 2배인 240초로 확장한다. 웹·시장 정보 도구의 원격 등록 한도는 120초다. 브라우저 도구는 최초 등록에서 2배, 원격 재등록에서 또 2배가 적용된다. Owner 로컬 도구도 `register_routed_service_tools`에서 브라우저 기본 한도의 2배로 등록되므로 **Owner 로컬 대비 원격은 2배**다. `terminal_run`의 실제 셸 실행과 서버의 원격 terminal 결과 대기는 시간 제한이 없고, 다른 일반 원격 도구 결과 대기 상한은 **600초**다. 명시적 취소 및 연결 오류는 별도로 처리한다. 세션 연결·유휴 기간과는 별개이고, 오류를 로컬 실행으로 대체하지 않는다. 도구별 시간 제한은 `register_local_pc_tools`와 워커의 `REMOTE_TOOL_TIMEOUT_MULTIPLIER`를 함께 확인해야 한다.
 
 ## 공통 인코딩 계약
 

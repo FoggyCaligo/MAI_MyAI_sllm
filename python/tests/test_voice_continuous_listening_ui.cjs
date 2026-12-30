@@ -5,14 +5,14 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'mai/app/static/voice-input.js'), 'utf8');
 
-async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false}) {
+async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false}) {
   const nodes = new Map();
   const listeners = {};
   const contexts = [];
   const recordingLengths = [];
   const sampleRate = 8000;
   let resolveFirstChunk;
-  let sent = 0, transcribed = 0, microphoneStarts = 0, enrolled = !needsEnrollment, enrollCalls = 0;
+  let sent = 0, transcribed = 0, microphoneStarts = 0, enrolled = !needsEnrollment, profileCount = needsEnrollment ? 0 : 1, enrollCalls = 0;
   const elt = id => {
     if (!nodes.has(id)) {
       nodes.set(id, {
@@ -57,7 +57,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async fetch(url, options) {
       let data;
       if (url === '/voice/config') {
-        data = {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, enrollment_min_speech_seconds: 3}};
+        data = {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, count: profileCount, max_profiles: 5, enrollment_min_speech_seconds: 3}};
       } else if (url === '/voice/activity') {
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length <= 8 * sampleRate, 'VAD uses a bounded audio window');
@@ -67,16 +67,32 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
           speech_start_seconds: first < 0 ? null : first / sampleRate,
           speech_end_seconds: last < 0 ? null : (last + 1) / sampleRate,
         };
+      } else if (url === '/voice/speaker-activity') {
+        const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
+        assert.ok(audio.length <= 2 * sampleRate, 'Speaker activity uses a bounded context window');
+        const segments = [];
+        let rejected = 0;
+        for (let i = 0; i < audio.length;) {
+          const value = audio[i];
+          let end = i + 1;
+          while (end < audio.length && audio[end] === value) end++;
+          if (value > 0 && value < 5000) segments.push({start_seconds: i / sampleRate, end_seconds: end / sampleRate});
+          else if (value) rejected++;
+          i = end;
+        }
+        data = {segments, rejected_segments: rejected};
       } else if (url === '/voice/enroll') {
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length >= 3 * sampleRate);
         enrolled = true;
         enrollCalls++;
-        data = {enrolled: true};
+        profileCount++;
+        data = {enrolled: true, count: profileCount, max_profiles: 5};
       } else if (url === '/voice/transcribe') {
         transcribed++;
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         recordingLengths.push(audio.length);
+        assert.ok(audio.every(sample => sample >= 0 && sample < 5000), 'Unverified speaker samples must never reach transcription');
         assert.ok(audio.length <= 120 * sampleRate, 'A transcription chunk must meet the server time limit');
         assert.ok(audio[0], 'The first chunk must start with the detected speech');
         if (invalidEmbeddingFirst && transcribed === 1) {
@@ -111,7 +127,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   };
   const feed = (context, seconds, speaking = false) => {
     context.processor.onaudioprocess({inputBuffer: {
-      getChannelData() {return new Float32Array(Math.round(seconds * sampleRate)).fill(speaking ? 0.1 : 0);}
+      getChannelData() {return new Float32Array(Math.round(seconds * sampleRate)).fill(speaking === "other" ? 0.4 : speaking ? 0.1 : 0);}
     }});
   };
   const feedSeconds = async (context, seconds, speaking = false) => {
@@ -134,18 +150,39 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(enrollCalls, 1);
     assert.equal(transcribed, 0);
     assert.equal(sent, 0);
-    assert.equal(elt('voice-enroll-btn').hidden, true);
+    assert.equal(elt('voice-enroll-btn').hidden, false);
+    assert.equal(elt('voice-enroll-btn').textContent, 'Add voice (1/5)');
     assert.equal(elt('mic-btn').classList.active, false);
+    elt('voice-enroll-btn').handlers.click();
+    await flush();
+    assert.equal(microphoneStarts, 2);
+    await feedSeconds(contexts[1], 4, true);
+    await feedSeconds(contexts[1], 5);
+    assert.equal(enrollCalls, 2);
+    assert.equal(elt('voice-enroll-btn').textContent, 'Add voice (2/5)');
+    assert.equal(sent, 0);
     return;
   }
   assert.equal(microphoneStarts, 1);
+  if (otherSpeaker) {
+    const context = contexts[0];
+    await feedSeconds(context, 8, 'other');
+    assert.equal(transcribed, 0, 'Other speaker cannot start a turn');
+    await feedSeconds(context, 3, true);
+    await feedSeconds(context, 4, 'other');
+    assert.equal(transcribed, 0, 'Wait for the enrolled speaker pause');
+    await feedSeconds(context, 2, 'other');
+    assert.equal(sent, 1, 'Ongoing other speaker must not delay auto-send');
+    assert.deepEqual(recordingLengths, [3 * sampleRate], 'Only enrolled audio is collected');
+    return;
+  }
   if (longSpeech) {
     const context = contexts[0];
     await feedSeconds(context, 130);
     await feedSeconds(context, 120, true);
     assert.equal(microphoneStarts, 1, 'Idle time and long speech keep the same microphone capture');
     assert.equal(transcribed, 0, 'The 120-second clock begins at speech, not microphone start');
-    await feedSeconds(context, failSecond ? 121 : 125, true);
+    await feedSeconds(context, failSecond ? 122 : 125, true);
     assert.equal(sent, 0, 'A full chunk must not send a chat message');
     if (stopWhileTranscribing) {
       await feedSeconds(context, 5);
@@ -164,21 +201,22 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     }
     await feedSeconds(context, 4);
     assert.equal(sent, 0, 'An utterance stays open until the full configured silence');
-    await feedSeconds(context, 1);
+    await feedSeconds(context, 2);
     assert.equal(sent, 1);
     assert.deepEqual(recordingLengths, [120, 120, 5].map(seconds => seconds * sampleRate));
     assert.equal(elt('msg-input').value, '구간 1 구간 2 구간 3');
   } else {
     feed(contexts[0], 0.1, true);
-    feed(contexts[0], 5.9);
+    feed(contexts[0], 6.9);
     await flush();
     assert.equal(transcribed, 1);
     assert.equal(sent, 0, 'Empty Whisper transcript must not be auto-submitted');
     assert.equal(microphoneStarts, 2, 'Recoverable STT must restart listening');
+    assert.match(elt('upload-status').textContent, mismatchFirst ? /Voice profile mismatch.*Listening again/ : invalidEmbeddingFirst ? /Voice could not be verified.*Listening again/ : /No speech recognized.*Listening again/);
     assert.equal(elt('mic-btn').classList.active, true);
     // Next utterance works through the same text form.
     feed(contexts[1], 0.1, true);
-    feed(contexts[1], 5.9);
+    feed(contexts[1], 6.9);
     await flush();
     assert.equal(transcribed, 2);
     assert.equal(sent, 1);
@@ -197,6 +235,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   await scenario({mismatchFirst: true});
   await scenario({invalidEmbeddingFirst: true});
   await scenario({needsEnrollment: true});
+  await scenario({otherSpeaker: true});
   await scenario({longSpeech: true});
   await scenario({longSpeech: true, failSecond: true});
   await scenario({longSpeech: true, stopWhileTranscribing: true});

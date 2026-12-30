@@ -16,13 +16,13 @@
 #### 1. 아래 실행 명령어 묶음 복사 후, 터미널을 열어 붙여넣은 후 엔터를 누른다. 
 ```bash
 git clone --branch dev https://github.com/FoggyCaligo/MAI_MyAI_sllm.git
-cd MAI_MyAI_sllm
+cd MAI_MyAI_sllm/python
 ./mai.sh setup
 ```
 #### 2. 각 명령어 별 설명
 **git clone --branch dev https://github.com/FoggyCaligo/MAI_MyAI_sllm.git**
 MAI 프로젝트의 깃허브 레포를 클론(다운로드)한다.
-**cd MAI_MyAI_sllm**
+**cd MAI_MyAI_sllm/python**
 클론한 레포에 해당하는 폴더로 이동한다.
 **./mai.sh setup** 
 MAI에 필요한 기타 구성요소들을 자동으로 다운로드하도록 묶은 설치스크립트를 실행한다.( 다운로드 하는 모든 목록은 3번에서 상세하게 설명한다.)
@@ -45,7 +45,9 @@ git clone https://github.com/FoggyCaligo/MAI_MEMORY.git MAI_MEMORY
 
 저장소 이름 변경 이전의 개인 `.env`에는 `data/` 또는 `MAI_MyAI_sllm_Memory/` 경로가 남아 있을 수 있으므로 [데이터 이전 안내](docs/memory-repository.md)를 참고해 경로를 직접 확인한다.
 
-## 2. 외부 API 및 Hugging Face 인증 설정 (선택)
+## 2. 외부 API 및 Hugging Face 인증 설정
+
+Lite 모드는 클라우드 LLM 설정이 필수이며 일반 모드에서는 선택 사항이다.
 
 로컬 GGUF 모델만 사용한다면 외부 API 토큰이 필요하지 않다. OpenAI, Claude(Anthropic), OpenRouter API를 사용하거나 Hugging Face에서 접근 제한 데이터셋(GAIA 등)을 다운로드하려면 **프로젝트 루트의 `.env`에 각 서비스의 토큰을 직접 설정**한다. `./mai.sh setup`으로 만들어진 기존 `.env`에 필요한 항목만 추가하면 된다.
 
@@ -60,7 +62,7 @@ MAI_ANTHROPIC_MODELS=claude-sonnet-4-5
 
 # OpenRouter API
 OPENROUTER_API_KEY=YOUR_OPENROUTER_API_KEY
-MAI_OPENROUTER_MODELS=openai/gpt-4.1
+MAI_OPENROUTER_MODELS=*
 
 # Hugging Face: GAIA 등 접근 제한 데이터 다운로드용 읽기 토큰
 HF_TOKEN=YOUR_HUGGING_FACE_READ_TOKEN
@@ -77,7 +79,7 @@ Hugging Face에서는 [Access Tokens](https://huggingface.co/settings/tokens)에
 
 세부 사항: [외부 모델 Provider](docs/cloud-model-providers.md), [GAIA 설치](benchmark/GAIA%20Benchmark/docs/README.md).
 
-## 3. 모델 추가 다운받는 방법
+## 3. 모델 추가 다운로드 (일반 모드 전용)
 기본 다운로드 모델 출처: https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/tree/main (Gemma 4 선택적 다운로드: https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/tree/main)
 
 1. 허깅페이스에서, llama.cpp이 지원하는 모델 중, 본인의 컴퓨터에서 가동 가능한 모델을 찾는다. 링크 : https://huggingface.co/models?apps=llama.cpp
@@ -107,9 +109,8 @@ move_gguf "portable/portable-models/gguf/gemma-4-E4B-it-Q8_0.gguf" "portable/por
 move_gguf "portable/portable-models/gguf/mmproj-gemma-4-E4B-it-Q8_0.gguf" "portable/portable-models/gguf/Gemma-4-E4B-Q8/"
 move_gguf "portable/portable-models/gguf/gemma-4-12b-it-qat-q4_0.gguf" "portable/portable-models/gguf/Gemma-4-12B/"
 move_gguf "portable/portable-models/gguf/mmproj-gemma-4-12b-it-qat-q4_0.gguf" "portable/portable-models/gguf/Gemma-4-12B/"
-move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/portable-models/gguf/LFM2.5-2.6B/
+move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/portable-models/gguf/LFM2.5-2.6B/"
 ```
-"
 `active.gguf` 및 `.cache/`는 모델 폴더로 옮기지 않는다. 기본 모델의 새 경로는 `settings.yaml`에 반영되어 있다. 수동 이동을 완료하지 않고 시작하면 기본 모델을 찾지 못하므로 명시적으로 실패한다. `./mai.sh check`로 먼저 점검하고 재시작한다.
 
 ## 4. 실행시키는 방법
@@ -128,7 +129,26 @@ move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/port
 
 루트의 `mai/`는 Python 패키지 디렉터리이므로 `./mai` 실행 파일은 없다. Ollama 전용 시작기와 별도 prepare 스크립트는 현재 코드에서 제거됐다. 모델·GPU·Verifier·도구 연동은 실행 후 별도로 확인한다.
 
-## 5. llama.cpp 업데이트 방법
+### 저사양 PC: 클라우드 전용 Lite 모드
+
+```bash
+./mai.sh setup --lite
+./mai.sh check --lite
+./start.sh --lite
+```
+
+PowerShell: `.\mai.ps1 setup -Lite`, `.\mai.ps1 check -Lite`, `.\mai.ps1 start -Lite`.
+Lite 설치는 llama.cpp와 기본 GGUF 다운로드, Linux GPU 필수 점검을 생략한다.
+Python/uv/의존성/Chromium은 준비한다. `start.sh --lite`는 로컬 모델 검사와
+서버 시작을 건너뛴다. OpenRouter API 키와 `MAI_OPENROUTER_MODELS`를 .env에 지정한다.
+여러 모델을 허용했다면 유효한 클라우드 기본값 또는 이전 클라우드 선택이 없을 때
+`settings.yaml`의 `MAI_LITE_MODEL: "openrouter:provider/model"`을 실제 모델 ID로 설정한다.
+저사양 PC는 `VOICE_STT_PROVIDER: web_speech`를 권장하나 브라우저 지원을 확인한다.
+Tailscale, 기억·도구·Verifier는 기존 방식대로 사용할 수 있다.
+종료 `./mai.sh end`, 재시작 `./mai.sh restart`(현재 모드 유지).
+일반/Lite를 전환하려면 정상 종료한 후 원하는 시작 명령을 실행한다.
+
+## 5. llama.cpp 업데이트 방법 (일반 모드 전용)
 
 - 먼저 MAI 종료. Windows Git Bash / Linux Bash에서 실행:
 ```bash
@@ -153,15 +173,19 @@ move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/port
 | 모델 전용 폴더의 `mmproj-*.gguf` | 해당 모델 프리셋의 이미지 입력용 projector 자동 연결 |
 | `LLAMACPP_REASONING_PRESERVE` | llama.cpp 추론 보존 여부 |
 | `MODEL_MAX_OUTPUT_TOKENS` | 모델 출력 토큰 한도(기본 32768) |
-| `MODEL_REQUEST_TIMEOUT_SECONDS` | **각 llama.cpp 모델 호출** 제한 시간(기본 500초, 전체 사용자 요청 시간 한도가 아님) |
+| `MODEL_REQUEST_TIMEOUT_SECONDS` | **각 모델 API 호출** 제한 시간(배포 설정 500초, 전체 사용자 요청 시간 한도가 아님) |
 | `MAI_VERIFIER_BLOCKING_MODE` | `critical` 또는 `strict` |
 | `MAI_VERIFIER_ENABLED` | 요청별 최종답변 검증 기본값(현재 `false`) |
 | `MAI_ANSWER_QUALITY_REVIEW` | 선택적 품질 검토(기본 `false`) |
-| `SESSION_HISTORY_MESSAGES` | 최근 대화 메시지 수(기본 10) |
+| `SESSION_HISTORY_MESSAGES` | 최근 대화 메시지 수(배포 설정 16) |
 | `MAX_INLINE_TOOL_RESULT_CHARS` | 모델에게 보여주는 도구 결과 크기 |
+| `MAI_LITE_MODEL` | 선택적 Lite 기본 클라우드 모델 ID |
+| `VOICE_STT_PROVIDER` | local(배포값) / web_speech |
+| `VOICE_MATCH_THRESHOLD` | 로컬 화자 유사도 기준 0.50 |
+| `VOICE_SILENCE_SECONDS` | 마지막 본인 발화 뒤 무음 5초 |
 | `REMOTE_HOSTING_PROVIDER` | `tailscale` / `cloudflare` / `none` |
 
-Windows llama.cpp 런처는 기본 컨텍스트 **131072**, GPU 레이어 요청 **99**, 최대 상주 모델 수 **1**을 사용한다. 실제 GPU에서 128K를 안정적으로 처리할 수 있다는 보장은 없다. Windows 상세 실행 인자는 `portable/start-portable-llamacpp-router.ps1`, Linux 프리셋은 `portable/start-portable-llamacpp-linux.sh`에서 확인한다.
+배포 `LLAMACPP_CONTEXT_SIZE: 65536` (64K)와 최대 상주 모델 수 1을 사용한다. 실제 GPU에서 64K를 안정적으로 처리할 수 있다는 보장은 없다. Windows 상세 실행 인자는 `portable/start-portable-llamacpp-router.ps1`, Linux 프리셋은 `portable/start-portable-llamacpp-linux.sh`에서 확인한다.
 
 Windows Git Bash에서 전체 Python 테스트:
 
