@@ -57,6 +57,8 @@ def test_linux_disallows_cmd_and_powershell():
 @pytest.mark.skipif(os.name != "nt", reason="Requires Git Bash on Windows")
 def test_windows_git_bash_real_execution_and_nonzero(tmp_path):
     result = asyncio.run(terminal_run(command="pwd && printf 'MAI_BASH_OK\\n'", cwd=str(tmp_path)))
+    assert result["shell"] == "bash"
+    assert result["shell_executable"]
     assert result["shell_family"] == "bash"
     assert "MAI_BASH_OK" in result["stdout"]
     with pytest.raises(TerminalCommandError) as error:
@@ -67,6 +69,8 @@ def test_windows_git_bash_real_execution_and_nonzero(tmp_path):
 @pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="Linux Bash integration only")
 def test_linux_bash_default_and_failure_preserved(tmp_path):
     result = asyncio.run(terminal_run(command="printf 'MAI_BASH_OK\\n'", cwd=str(tmp_path)))
+    assert result["shell"] == "bash"
+    assert result["shell_executable"]
     assert result["shell_family"] == "bash"
     assert "MAI_BASH_OK" in result["stdout"]
     with pytest.raises(TerminalCommandError) as error:

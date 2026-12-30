@@ -43,7 +43,8 @@ def test_current_host_and_tool_context_consistent(tmp_path):
     registry = ToolRegistry()
     register_terminal_tools(registry, cwd=tmp_path)
     context = registry.get("terminal_run").metadata["model_context"]
-    assert context["shell"] == host.shell_description
+    assert context["shell"] == host.shell_family
+    assert context["shell_executable"] == host.shell_description
     assert context["shell_family"] == host.shell_family
     assert context["posix_shell_syntax"] is True
 

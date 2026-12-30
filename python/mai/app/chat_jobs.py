@@ -22,6 +22,7 @@ class ChatJob:
     error: str | None = None
     task: asyncio.Task[Any] | None = None
     tools: list[dict[str, Any]] = field(default_factory=list)
+    active_tool: dict[str, Any] | None = None
     thinking: str | None = None
     model_round: int | None = None
     stream_progress: dict[str, Any] | None = None
@@ -58,9 +59,20 @@ class ChatJobStore:
         job.status = "running"
         job.updated_at = time.time()
 
+    def start_tool(self, job_id: str, *, round_number: int, name: str, arguments: dict[str, Any]) -> None:
+        job = self._require(job_id)
+        if job.active_tool is not None:
+            raise RuntimeError("previous tool attempt has not finished")
+        job.active_tool = {
+            "name": name, "arguments": dict(arguments),
+            "round_number": round_number, "started_at": time.time(),
+        }
+        job.updated_at = time.time()
+
     def append_tool(self, job_id: str, tool: dict[str, Any]) -> None:
         job = self._require(job_id)
         job.tools.append(dict(tool))
+        job.active_tool = None
         job.updated_at = time.time()
 
     def update_model_progress(self, job_id: str, *, thinking: str | None, model_round: int) -> None:
@@ -96,6 +108,7 @@ class ChatJobStore:
         job = self._require(job_id)
         job.status = "completed"
         job.thinking = None
+        job.active_tool = None
         job.response = response
         job.error = None
         job.updated_at = time.time()
@@ -104,6 +117,7 @@ class ChatJobStore:
         job = self._require(job_id)
         job.status = "failed"
         job.thinking = None
+        job.active_tool = None
         job.error = error
         job.response = response
         job.updated_at = time.time()
@@ -125,6 +139,7 @@ class ChatJobStore:
 
         job.status = "cancelled"
         job.thinking = None
+        job.active_tool = None
         job.response = {"detail": "chat job cancelled by user"}
         job.error = None
         job.updated_at = time.time()
@@ -195,6 +210,8 @@ class ChatJobStore:
             "response": job.response,
             "error": job.error,
             "tools": [dict(tool) for tool in job.tools],
+            "active_tool": ({**job.active_tool, "arguments": dict(job.active_tool["arguments"])}
+                            if job.active_tool is not None else None),
             "thinking": job.thinking,
             "model_round": job.model_round,
             "stream_progress": dict(job.stream_progress) if job.stream_progress is not None else None,

@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence, Callable
 import httpx
 
 from ..agent.guards import GuardConfig
-from ..agent.loop import ModelTurnObserver, ToolExecution, ToolExecutionObserver, VerificationRejectionObserver, VerificationAuditObserver
+from ..agent.loop import ModelTurnObserver, ToolExecution, ToolExecutionObserver, ToolStartObserver, VerificationRejectionObserver, VerificationAuditObserver
 from ..agent.runtime import AgentRuntime
 from ..agent.tool_results import ToolResultStore, register_tool_result_tools
 from ..agent.verification import FinalGroundingVerifier
@@ -361,6 +361,7 @@ class MAIRuntime:
         user_created_at: float | None = None,
         verify: bool = True,
         on_tool_execution: ToolExecutionObserver | None = None,
+        on_tool_start: ToolStartObserver | None = None,
         on_model_turn: ModelTurnObserver | None = None,
         on_round_timing: Callable[[int, dict[str, Any]], None] | None = None,
         on_model_timeout_diagnostic: Callable[[int, dict[str, Any]], None] | None = None,
@@ -435,6 +436,7 @@ class MAIRuntime:
                     prior_messages=messages,
                     images=inline_images,
                     on_tool_execution=on_tool_execution,
+                    on_tool_start=on_tool_start,
                     on_model_turn=on_model_turn,
                     on_round_timing=on_round_timing,
                     on_model_timeout_diagnostic=on_model_timeout_diagnostic,

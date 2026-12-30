@@ -130,8 +130,10 @@
   }
   window.maiSettlePreviousPresentation = settlePreviousPresentation;
 
-  function renderLiveToolProgress(tools) {
-    if (!liveProgressWrap || !Array.isArray(tools) || !tools.length) return;
+  function renderLiveToolProgress(tools, activeTool) {
+    if (!liveProgressWrap || !Array.isArray(tools)) return;
+    if (activeTool) tools = [...tools, {...activeTool, running: true}];
+    if (!tools.length) return;
 
     let panel = liveProgressWrap.querySelector('[data-live-tool-progress="true"]');
     const existingEntries = panel?.querySelector('.tool-log-entries');
@@ -163,8 +165,13 @@
       const name = document.createElement('span');
       name.textContent = tool.name;
       const status = document.createElement('span');
-      status.textContent = tool.ok ? 'ok' : (tool.error_type || 'failed');
-      if (!tool.ok) status.className = 'tool-failed';
+      if (tool.running) {
+        const seconds = Math.max(0, Math.floor(Date.now() / 1000 - tool.started_at));
+        status.textContent = 'running (' + seconds + 's)';
+      } else {
+        status.textContent = tool.ok ? 'ok' : (tool.error_type || 'failed');
+        if (!tool.ok) status.className = 'tool-failed';
+      }
       head.append(name, status);
 
       const args = document.createElement('div');
@@ -355,7 +362,7 @@
       }
       if (data.status === 'pending' || data.status === 'running' || data.status === 'cancelling') {
         renderLiveThinking(data.thinking, data.verification_rejections);
-        renderLiveToolProgress(Array.isArray(data.tools) ? data.tools : []);
+        renderLiveToolProgress(Array.isArray(data.tools) ? data.tools : [], data.active_tool);
       }
       if (data.status === 'completed') {
         localStorage.removeItem(storageKey);

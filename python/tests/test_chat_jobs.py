@@ -317,3 +317,22 @@ def test_terminal_jobs_clear_live_thinking_preview():
             assert snapshot["status"] == terminal
             assert snapshot["thinking"] is None
     asyncio.run(exercise())
+
+
+def test_active_tool_attempt_is_separate_from_completed_results():
+    store = ChatJobStore()
+    job = store.create(auth_user_id="owner")
+    store.mark_running(job.job_id)
+    store.start_tool(job.job_id, round_number=4, name="terminal_run", arguments={"command": "echo test"})
+    snapshot = store.snapshot_for(job_id=job.job_id, auth_user_id="owner")
+    assert snapshot["active_tool"]["name"] == "terminal_run"
+    assert snapshot["active_tool"]["round_number"] == 4
+    assert snapshot["active_tool"]["started_at"] > 0
+    assert snapshot["tools"] == []
+    store.append_tool(job.job_id, {"name": "terminal_run", "ok": False, "error_type": "ToolArgumentsError"})
+    snapshot = store.snapshot_for(job_id=job.job_id, auth_user_id="owner")
+    assert snapshot["active_tool"] is None
+    assert snapshot["tools"][0]["ok"] is False
+    store.start_tool(job.job_id, round_number=5, name="terminal_run", arguments={"command": "echo test"})
+    run(store.cancel_for(job_id=job.job_id, auth_user_id="owner"))
+    assert store.snapshot_for(job_id=job.job_id, auth_user_id="owner")["active_tool"] is None

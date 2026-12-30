@@ -102,6 +102,7 @@ class ToolExecution:
 
 
 ToolExecutionObserver = Callable[[ToolExecution], None]
+ToolStartObserver = Callable[[int, NativeToolCall], None]
 ModelTurnObserver = Callable[[int, ModelTurn], None]
 VerificationRejectionObserver = Callable[[int, FinalVerificationResult], None]
 VerificationAuditObserver = Callable[[int, str, Mapping[str, Any]], None]
@@ -176,6 +177,7 @@ class AgentLoop:
         think: ThinkSetting | None = None,
         options: Mapping[str, Any] | None = None,
         on_tool_execution: ToolExecutionObserver | None = None,
+        on_tool_start: ToolStartObserver | None = None,
         on_model_turn: ModelTurnObserver | None = None,
         on_round_timing: Callable[[int, dict[str, Any]], None] | None = None,
         on_model_timeout_diagnostic: Callable[[int, dict[str, Any]], None] | None = None,
@@ -619,6 +621,8 @@ class AgentLoop:
                         _format_log_arguments(call.arguments),
                     )
                     started = time.perf_counter()
+                    if on_tool_start is not None:
+                        on_tool_start(round_number, call)
                     try:
                         guard.before_tool_call(call.name, call.arguments)
                     except AgentGuardError as exc:
