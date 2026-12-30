@@ -4,6 +4,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict
 
 from portable.restart_mai import detach
+from mai.app.settings import restart_environment
 from .registry import ToolRegistry
 
 
@@ -21,7 +22,7 @@ def register_restart_tool(registry: ToolRegistry) -> None:
             "An independent manager survives the old MAI process, stops it and its model runtime, "
             "then launches MAI and the model runtime again. "
             "With update=true, the manager runs git pull --ff-only origin dev between stop and start; "
-            "with update=false, it starts again without pulling code. "
+            "with update=false, it starts again without pulling code. Both modes reload .env and settings.yaml. Use update=false for configuration-only changes. "
             "Current in-flight chat, model and tool operations end and do not automatically resume. "
             "Invoke ONLY when the user's current text/voice request explicitly "
             "authorizes restart or its established task scope explicitly includes "
@@ -33,7 +34,7 @@ def register_restart_tool(registry: ToolRegistry) -> None:
             "independent coordinator accepted the request, NOT successful restart."
         ),
         input_model=RestartInput,
-        handler=lambda update: detach(update=update, await_handoff=True),
+        handler=lambda update: detach(update=update, await_handoff=True, environ=restart_environment()),
         timeout_seconds=15,
         category="host-lifecycle",
         activation_requires_invocation=True,

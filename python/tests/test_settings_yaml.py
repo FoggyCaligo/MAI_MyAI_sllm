@@ -92,3 +92,31 @@ def test_common_memory_guard_toggle_accepts_true_and_false(tmp_path: Path) -> No
             encoding="utf-8",
         )
         assert read_config(path)["LLAMACPP_MEMORY_GUARD_ENABLED"] is expected
+
+
+def test_restart_reloads_file_values_and_preserves_explicit_env(tmp_path, monkeypatch):
+    import os
+    from mai.app import settings
+
+    monkeypatch.setattr(settings, "_file_loaded_keys", frozenset())
+    for key in ("MAI_OPENROUTER_MODELS", "MAI_VERIFIER_ENABLED", "TEST_REMOVED_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MAIN_MODEL", "explicit")
+    (tmp_path / ".env").write_text("MAI_OPENROUTER_MODELS=*\nTEST_REMOVED_CONFIG=old\n", encoding="utf-8")
+    (tmp_path / "settings.yaml").write_text("MAIN_MODEL: default\nMAI_VERIFIER_ENABLED: true\n", encoding="utf-8")
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    settings.load_runtime_settings(tmp_path)
+    assert os.environ["MAI_OPENROUTER_MODELS"] == "*"
+    assert os.environ["MAI_VERIFIER_ENABLED"] == "true"
+    restart_env = settings.restart_environment()
+    assert restart_env["MAIN_MODEL"] == "explicit"
+    assert not {"MAI_OPENROUTER_MODELS", "MAI_VERIFIER_ENABLED", "TEST_REMOVED_CONFIG"} & restart_env.keys()
+    (tmp_path / ".env").write_text("MAI_OPENROUTER_MODELS=openai/gpt-6-luna\n", encoding="utf-8")
+    (tmp_path / "settings.yaml").write_text("MAIN_MODEL: default\nMAI_VERIFIER_ENABLED: false\n", encoding="utf-8")
+    monkeypatch.setattr(os, "environ", restart_env)
+    monkeypatch.setattr(settings, "_file_loaded_keys", frozenset())
+    settings.load_runtime_settings(tmp_path)
+    assert os.environ["MAI_OPENROUTER_MODELS"] == "openai/gpt-6-luna"
+    assert os.environ["MAI_VERIFIER_ENABLED"] == "false"
+    assert "TEST_REMOVED_CONFIG" not in os.environ
+    assert os.environ["MAIN_MODEL"] == "explicit"

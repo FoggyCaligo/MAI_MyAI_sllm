@@ -77,7 +77,10 @@ def test_tool_requires_explicit_boolean_and_handoff(monkeypatch):
     receipt = asyncio.run(tool.invoke({"update": False}))
     assert receipt["status"] == "accepted"
     assert receipt["result_confirmed"] is False
-    assert observed == [{"update": False, "await_handoff": True}]
+    assert len(observed) == 1
+    assert observed[0]["update"] is False
+    assert observed[0]["await_handoff"] is True
+    assert isinstance(observed[0]["environ"], dict)
 
 
 def test_handoff_is_atomic_and_structured(monkeypatch, tmp_path):
@@ -229,3 +232,29 @@ def test_stop_reports_orphaned_gateway_without_killing(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="companion ports remain occupied"):
         module.stop_registered_server()
     assert module.IDENTITY.exists()
+
+
+def test_equal_revision_skips_dirty_tree_checks(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "same-commit\n")
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        assert "diff" not in args
+    monkeypatch.setattr(subprocess, "run", run)
+    assert module.preflight_update() is None
+    assert any("fetch" in args for args in calls)
+
+
+def test_detach_passes_clean_environment(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    seen = {}
+    class Process:
+        pid = 1234
+    def popen(*args, **kwargs):
+        seen.update(kwargs)
+        return Process()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    env = {"EXPLICIT_OVERRIDE": "present"}
+    assert module.detach(update=False, environ=env)["status"] == "accepted"
+    assert seen["env"] == env

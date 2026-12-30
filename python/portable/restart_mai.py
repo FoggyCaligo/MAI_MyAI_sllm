@@ -189,7 +189,7 @@ def signal_handoff(request_id: str, *, completed: bool) -> None:
     temporary.replace(target)
 
 
-def preflight_update() -> str:
+def preflight_update() -> str | None:
     """Verify dev can update safely *before* terminating the running service.
 
     Only fetching the remote ref happens here, which leaves the working tree
@@ -207,6 +207,9 @@ def preflight_update() -> str:
         ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", local, remote],
         check=True,
     )
+    # No incoming commit means no working-tree mutation is needed.
+    if local == remote:
+        return None
     # git diff only considers tracked files; include staged and unstaged changes.
     subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet"], check=True)
     subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet"], check=True)
@@ -241,7 +244,8 @@ def coordinate(*, update: bool, request_id: str | None = None) -> None:
         if branch != "dev":
             raise RuntimeError(f"Only dev may be updated by restart (current: {branch!r})")
         target_revision = preflight_update() if update else None
-        print(f"Restart preflight complete target={target_revision or 'no-update'}", flush=True)
+        target_status = target_revision or ("already-current" if update else "no-update")
+        print(f"Restart preflight complete target={target_status}", flush=True)
         stop_registered_server()
         if target_revision is not None:
             subprocess.run(
@@ -269,7 +273,8 @@ def coordinate(*, update: bool, request_id: str | None = None) -> None:
         LOCK.unlink(missing_ok=True)
         PENDING.unlink(missing_ok=True)
 
-def detach(*, update: bool, await_handoff: bool = False) -> dict[str, object]:
+def detach(*, update: bool, await_handoff: bool = False,
+           environ: dict[str, str] | None = None) -> dict[str, object]:
     DATA.mkdir(parents=True, exist_ok=True)
     request_id = str(uuid.uuid4()) if await_handoff else None
     fd = os.open(PENDING, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -282,7 +287,7 @@ def detach(*, update: bool, await_handoff: bool = False) -> dict[str, object]:
             process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--coordinate", "--update" if update else "--no-update", *(["--request-id", request_id] if request_id else [])],
                                        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=output,
                                        stderr=subprocess.STDOUT, close_fds=True, creationflags=flags,
-                                       start_new_session=sys.platform != "win32")
+                                       start_new_session=sys.platform != "win32", env=environ)
     except BaseException:
         PENDING.unlink(missing_ok=True)
         raise

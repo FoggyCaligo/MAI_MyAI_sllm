@@ -6,6 +6,10 @@ from pathlib import Path
 from collections.abc import Mapping
 
 import yaml
+from dotenv import load_dotenv
+
+# Track only variables introduced by project files, not explicit parent overrides.
+_file_loaded_keys: frozenset[str] = frozenset()
 
 # The YAML file is deliberately a flat mapping of existing environment-setting names.
 # This keeps the pre-existing typed validation at each consumer intact.
@@ -76,3 +80,17 @@ def load_settings(path: Path, *, environ: dict[str, str] | None = None) -> dict[
     for key, value in result.items():
         target.setdefault(key, value)
     return result
+
+
+def load_runtime_settings(root: Path) -> None:
+    """Load project configuration while retaining its environment provenance."""
+    global _file_loaded_keys
+    before = set(os.environ)
+    load_dotenv(root / ".env")
+    load_settings(root / "settings.yaml")
+    _file_loaded_keys = _file_loaded_keys | (set(os.environ) - before)
+
+
+def restart_environment() -> dict[str, str]:
+    """Preserve explicit parent overrides; reload file-derived settings on restart."""
+    return {key: value for key, value in os.environ.items() if key not in _file_loaded_keys}
