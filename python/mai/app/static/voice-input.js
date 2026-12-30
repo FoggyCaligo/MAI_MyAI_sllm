@@ -1,5 +1,6 @@
 (() => {
   const mic = document.getElementById('mic-btn');
+  const enroll = document.getElementById('voice-enroll-btn');
   const speaker = document.getElementById('tts-toggle-btn');
   const voiceSelect = document.getElementById('tts-voice-select');
   const voiceStorageKey = 'mai.tts.voiceURI';
@@ -372,7 +373,12 @@
       }
 
       capture.checkedThrough = windowEnd;
-      while (capture.lastSpeechEnd !== null && capture.lastSpeechEnd - capture.chunkStart > capture.chunkSamples) {
+      if (capture.enrolling && capture.chunkStart !== null &&
+          capture.lastSpeechEnd - capture.chunkStart >= capture.chunkSamples) {
+        void finish();
+        return;
+      }
+      while (!capture.enrolling && capture.lastSpeechEnd !== null && capture.lastSpeechEnd - capture.chunkStart > capture.chunkSamples) {
         // Leave audio for the next chunk even if we crossed the limit by a few samples.
         const end = Math.min(capture.chunkStart + capture.chunkSamples, capture.lastSpeechEnd - capture.chunkTailSamples);
         queueTranscription(capture, end);
@@ -406,6 +412,22 @@
     try {
       await capture.context.close();
       if (discard || !voiceMode || revision !== modeRevision) return;
+      if (capture.enrolling) {
+        if (capture.chunkStart === null || capture.lastSpeechEnd === null) {
+          throw new Error('No speech detected for voice enrollment.');
+        }
+        const body = new FormData();
+        const end = Math.min(capture.lastSpeechEnd, capture.chunkStart + capture.chunkSamples);
+        body.append('file', toWave(readSamples(capture, capture.chunkStart, end), capture.sampleRate), 'voice.wav');
+        setStatus('Registering voice profile...');
+        const result = await request('/voice/enroll', {method: 'POST', body, signal: capture.controller.signal});
+        if (!voiceMode || revision !== modeRevision) return;
+        if (result.enrolled !== true) throw new Error('Invalid voice enrollment response.');
+        enroll.hidden = true;
+        setVoiceMode(false);
+        setStatus('Voice profile registered. Press the microphone to start listening.');
+        return;
+      }
       setStatus('Transcribing…');
       if (!capture.transcriptionError && capture.lastSpeechEnd > capture.chunkStart) {
         queueTranscription(capture, capture.lastSpeechEnd);
@@ -415,12 +437,19 @@
       if (capture.transcriptionError) throw capture.transcriptionError;
       submitRecognizedText(capture.transcripts.join(' '));
     } catch (error) {
-      retryAfterRecoverableVoiceFailure =
-        !capture.transcripts.length && error.status === 422 && error.code === 'insufficient_speech';
+      if (capture.enrolling && voiceMode && revision === modeRevision) {
+        setVoiceMode(false);
+        setStatus('Voice enrollment failed: ' + error.message, true);
+        return;
+      }
+      const mismatch = error.status === 403 && error.code === 'speaker_mismatch';
+      const invalidEmbedding = error.status === 422 && error.code === 'speaker_embedding_invalid';
+      retryAfterRecoverableVoiceFailure = mismatch || invalidEmbedding ||
+        (!capture.transcripts.length && error.status === 422 && error.code === 'insufficient_speech');
       if (voiceMode && revision === modeRevision) {
         setStatus(
           retryAfterRecoverableVoiceFailure
-            ? 'No speech recognized · listening again…'
+            ? (mismatch ? 'Voice profile mismatch · listening again…' : invalidEmbedding ? 'Voice could not be verified · speak a little longer' : 'No speech recognized · listening again…')
             : `Speech processing failed: ${error.message}`,
           !retryAfterRecoverableVoiceFailure,
         );
@@ -433,7 +462,7 @@
     }
   }
 
-  async function start() {
+  async function start(enrolling = false) {
     if (starting || active || finishingCapture || webRecognition || !voiceMode) return;
     const revision = modeRevision;
     starting = true;
@@ -446,7 +475,8 @@
         throw new Error('Invalid VOICE_SILENCE_SECONDS setting.');
       }
       let webSpeechStartupError = null;
-      if (config.stt_provider === 'web_speech') {
+      if (!enrolling && config.stt_provider === 'web_speech') {
+        enroll.hidden = true;
         if (!voiceMode || revision !== modeRevision) return;
         try {
           startWebSpeech(config, revision);
@@ -457,6 +487,23 @@
           webSpeechStartupError = error;
           console.warn('Web Speech startup failed; trying local STT:', error);
         }
+      }
+      if (!voiceMode || revision !== modeRevision) return;
+      const profile = config.local_voice_profile;
+      if (typeof profile?.enrolled !== 'boolean' || !Number.isFinite(profile.enrollment_min_speech_seconds) ||
+          profile.enrollment_min_speech_seconds <= 0) {
+        throw new Error('Invalid local voice profile configuration.');
+      }
+      enroll.hidden = profile.enrolled;
+      if (!enrolling && !profile.enrolled) {
+        setVoiceMode(false);
+        setStatus('Local STT requires a voice profile. Press Enroll voice to register.', true);
+        return;
+      }
+      if (enrolling && profile.enrolled) {
+        setVoiceMode(false);
+        setStatus('Voice profile is already registered.', true);
+        return;
       }
       const {max_recording_seconds: maxSeconds, max_recording_bytes: maxBytes} = config;
       if (!Number.isFinite(maxSeconds) || maxSeconds < 1 || !Number.isSafeInteger(maxBytes) ||
@@ -481,7 +528,7 @@
         Math.floor((maxBytes - wavHeaderBytes) / pcmSampleBytes),
       );
       const capture = {
-        stream, context, source, processor, chunks: [],
+        stream, context, source, processor, chunks: [], enrolling,
         sampleRate: context.sampleRate,
         sampleCount: 0, bufferStart: 0, checkedThrough: 0, lastCheck: 0, checking: false,
         chunkStart: null, lastSpeechEnd: null,
@@ -503,15 +550,22 @@
           void checkSpeechEnd(capture);
         }
       };
-      setStatus(webSpeechStartupError
+      setStatus(enrolling ? 'Speak for at least ' + profile.enrollment_min_speech_seconds + ' seconds, then pause.' : webSpeechStartupError
         ? `Web Speech startup failed (${webSpeechStartupError.message}); Local STT listening…`
         : 'Listening · sends after the configured pause');
     } catch (error) {
+      if (voiceMode && revision === modeRevision) setVoiceMode(false);
       setStatus(`Microphone failed: ${error.message}`, true);
     } finally {
       starting = false;
     }
   }
+
+  enroll.addEventListener('click', () => {
+    if (voiceMode || starting || active || finishingCapture || webRecognition) return;
+    setVoiceMode(true);
+    void start(true);
+  });
 
   mic.addEventListener('click', () => {
     if (voiceMode) {

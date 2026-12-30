@@ -49,7 +49,7 @@ async function scenario({webAvailable = true, failStart = false, failLater = fal
         ok: true, status: 200, headers: {get: () => 'application/json'},
         async json() {return {
           stt_provider: 'web_speech', silence_seconds: 5,
-          max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024
+          max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled: true, enrollment_min_speech_seconds: 3}
         };}
       };
     }

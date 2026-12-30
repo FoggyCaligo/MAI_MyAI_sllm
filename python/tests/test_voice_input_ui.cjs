@@ -34,7 +34,7 @@ async function run() {
     async fetch(path) {
       calls.push(path);
       const data = path === '/voice/config'
-        ? {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024}
+        ? {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled: true, enrollment_min_speech_seconds: 3}}
         : path === '/voice/activity' ? {speech_start_seconds: 0, speech_end_seconds: 0.1} : {text: '응'};
       return {ok: true, status: 200, headers: {get() {return 'application/json';}}, async json() {return data;}};
     }
@@ -56,5 +56,5 @@ async function run() {
 
 (async () => {
   await run();
-  console.log('PASS: short voice input submitted without speaker registration.');
+  console.log('PASS: short voice input submitted with an enrolled local profile.');
 })().catch(error => {console.error(error); process.exitCode = 1;});
