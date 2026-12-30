@@ -1,13 +1,14 @@
 """Optional cloud API adapters for MAI's provider-neutral agent loop.
 
 Secrets are read only from environment/.env, never from settings.yaml.
-No provider fallback. Tool calls are normalized to the existing MAI contract.
+No cross-provider fallback. Tool calls are normalized to the existing MAI contract.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import logging
 import os
 import time
 from typing import Any
@@ -112,11 +113,38 @@ class CloudAPIAdapter:
         else:
             payload = self._openai_payload(request)
             headers = {"Authorization": f"Bearer {secret}"}
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(self.config.request_timeout_seconds)) as client:
-                response = await client.post(endpoint, json=payload, headers=headers)
+        tier = os.getenv("OPENROUTER_SERVICE_TIER", "default").strip().lower() if self.provider == "openrouter" else "default"
+        if tier not in {"default", "flex", "priority"}:
+            raise ValueError("Invalid OPENROUTER_SERVICE_TIER")
+        fallback = os.getenv("OPENROUTER_FLEX_FALLBACK", "true").lower() == "true"
+        logger = logging.getLogger(__name__)
+        async def send(active_tier):
+            body = dict(payload)
+            timeout = self.config.request_timeout_seconds
+            if self.provider == "openrouter":
+                body["service_tier"] = active_tier
+                if active_tier == "flex":
+                    timeout = float(os.getenv("OPENROUTER_FLEX_TIMEOUT", "120"))
+            started = time.monotonic()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
+                response = await client.post(endpoint, json=body, headers=headers)
                 response.raise_for_status()
-                data = response.json()
+                result = response.json()
+            if self.provider == "openrouter" and isinstance(result, dict):
+                usage = result.get("usage") or {}
+                logger.info("OpenRouter requested_tier=%s actual_tier=%s elapsed_seconds=%.3f cost=%s",
+                            active_tier, result.get("service_tier", "unknown"),
+                            time.monotonic() - started, usage.get("cost"))
+            return result
+        try:
+            try:
+                data = await send(tier)
+            except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+                retryable = isinstance(exc, httpx.TimeoutException) or exc.response.status_code in {429, 502, 503, 504}
+                if tier != "flex" or not fallback or not retryable:
+                    raise
+                logger.warning("OpenRouter flex failed; retrying once with default tier")
+                data = await send("default")
         except httpx.TimeoutException as exc:
             raise ModelChatTimeoutError(f"{self.provider} chat request timed out") from exc
         except httpx.HTTPStatusError as exc:

@@ -250,3 +250,29 @@ def test_invalid_internal_reasoning_state_fails_before_request(state):
     with pytest.raises(ModelProtocolError):
         _openai_messages([{"role": "assistant", "content": "", "reasoning_state": state,
                            "_provider_state_source": source}], provider_state_source=source)
+def test_flex_fallback(monkeypatch):
+    import asyncio
+    import httpx
+    from mai.llm import cloud_api
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setenv("OPENROUTER_SERVICE_TIER", "flex")
+    monkeypatch.setenv("OPENROUTER_FLEX_FALLBACK", "true")
+    monkeypatch.setenv("OPENROUTER_FLEX_TIMEOUT", "120")
+    calls = []
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def post(self, endpoint, json, headers):
+            calls.append(json["service_tier"])
+            req = httpx.Request("POST", endpoint)
+            if len(calls) == 1:
+                return httpx.Response(503, request=req)
+            return httpx.Response(200, request=req, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    asyncio.run(adapter.chat(ChatRequest(messages=())))
+    assert calls == ["flex", "default"]

@@ -208,3 +208,7 @@ Windows Git Bash에서 전체 Python 테스트:
 Linux에서는 `./mai.sh setup`에서 설치한 호스트 캐시 Python으로 `-m pytest -q`를 실행한다. 테스트 수집 오류, 필수 의존성 누락, 실행 실패를 성공으로 취급하지 않는다.
 
 추가 정보: [Portable 안내](portable/README.md), [GGUF 모델 선택](docs/llamacpp-gguf-model-selection.md), [원격 워커](docs/remote-native-worker.md), [Verifier](docs/verifier.md).
+
+### OpenRouter service tier
+
+Set `OPENROUTER_SERVICE_TIER=flex` in .env to request Flex, or use default/priority. Unset defaults to default. Set `OPENROUTER_FLEX_FALLBACK=true` to retry once at normal pricing on timeout or HTTP 429/502/503/504; a timed-out request may still incur charges. `OPENROUTER_FLEX_TIMEOUT=120` controls the HTTP timeout in seconds. Logs record requested and reported tiers, elapsed time and reported cost when available. Provider support is required. Restart MAI after changing .env.
