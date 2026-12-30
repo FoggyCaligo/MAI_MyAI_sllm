@@ -57,3 +57,6 @@ dist/
 /MAI_light_instant_runner/launcher/obj/
 /MAI_light_instant_runner/MAI/*
 !/MAI_light_instant_runner/MAI/.gitkeep
+
+# Local authentication sessions must never enter the memory backup repository.
+/.mai-local/
