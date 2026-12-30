@@ -25,6 +25,7 @@ from ..llm.cloud_api import configured_models
 from ..remote.session import AgentResponse, RemoteExecutionError, remote_sessions
 from .access import AccessDeniedError, AccessPolicy, AccessPrincipal, AccessRole
 from .login_rate_limit import LoginRateLimiter
+from .auth_sessions import AuthSessionStore
 from .chat_sessions import ChatSessionStore
 from .audit_log import AuditLogStore
 from .runtime import MAIRuntime
@@ -43,7 +44,7 @@ _access_policy: AccessPolicy | None = None
 _chat_session_store: ChatSessionStore | None = None
 _hosting = None
 _hosting_provider = 'none'
-_auth_sessions: dict[str, AccessPrincipal] = {}
+_auth_sessions: AuthSessionStore | None = None
 _voice_service: VoiceService | None = None
 _login_rate_limiter: LoginRateLimiter | None = None
 
@@ -112,17 +113,9 @@ def _selected_model_for_principal(
 
 
 def _store_login_session(principal: AccessPrincipal) -> str:
-    previous_tokens = [
-        token
-        for token, existing in _auth_sessions.items()
-        if existing.user_id == principal.user_id
-    ]
-    for token in previous_tokens:
-        _auth_sessions.pop(token, None)
-
-    token = secrets.token_urlsafe(32)
-    _auth_sessions[token] = principal
-    return token
+    if _auth_sessions is None:
+        raise RuntimeError("auth session store is not initialized")
+    return _auth_sessions.issue(principal)
 
 
 def _get_chat_session_store() -> ChatSessionStore:
@@ -172,7 +165,7 @@ async def _remote_idle_reaper() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    global _runtime, _access_policy, _chat_session_store, _hosting, _hosting_provider, _voice_service, _login_rate_limiter
+    global _runtime, _access_policy, _chat_session_store, _hosting, _hosting_provider, _voice_service, _login_rate_limiter, _auth_sessions
     # Standalone run_server.py starts without Portable launcher: migrate before DB open.
     from portable.runtime_data_paths import migrate, normalize_legacy_environment
     project_root = Path(__file__).resolve().parents[2]
@@ -185,6 +178,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         owner_users=os.environ.get("OWNER_USERS"),
         trial_users=os.environ.get("TRIAL_USERS"),
     )
+    _auth_sessions = AuthSessionStore(project_root / ".mai-local" / "auth-sessions.sqlite3", _access_policy)
     _chat_session_store = ChatSessionStore(_db_path("CHAT_DB_PATH"))
     _login_rate_limiter = LoginRateLimiter(_db_path("LOG_DB_PATH"))
     # PR #134 initially keyed persisted chat rows by login ID. Move those rows
@@ -234,7 +228,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await idle_reaper
         except asyncio.CancelledError:
             pass
-        _auth_sessions.clear()
+        _auth_sessions = None
         if _hosting is not None:
             _hosting.stop()
             _hosting = None
@@ -304,13 +298,15 @@ def _get_access_policy() -> AccessPolicy:
 
 def _principal_from_authorization(authorization: str | None) -> tuple[str, AccessPrincipal]:
     if authorization is None:
-        raise HTTPException(status_code=401, detail="authentication required")
+        raise HTTPException(status_code=401, detail="authentication required", headers={"X-MAI-Auth-Invalid": "1"})
     scheme, separator, token = authorization.partition(" ")
     if separator != " " or scheme != "Bearer" or not token:
-        raise HTTPException(status_code=401, detail="invalid authorization header")
+        raise HTTPException(status_code=401, detail="invalid authorization header", headers={"X-MAI-Auth-Invalid": "1"})
+    if _auth_sessions is None:
+        raise RuntimeError("auth session store is not initialized")
     principal = _auth_sessions.get(token)
     if principal is None:
-        raise HTTPException(status_code=401, detail="invalid or expired login session")
+        raise HTTPException(status_code=401, detail="invalid or expired login session", headers={"X-MAI-Auth-Invalid": "1"})
     return token, principal
 
 
@@ -410,7 +406,9 @@ async def me(authorization: str | None = Header(default=None)) -> dict[str, str]
 @app.post("/logout")
 async def logout(authorization: str | None = Header(default=None)) -> dict[str, bool]:
     token, principal = _principal_from_authorization(authorization)
-    _auth_sessions.pop(token, None)
+    if _auth_sessions is None:
+        raise RuntimeError("auth session store is not initialized")
+    _auth_sessions.revoke(token)
     return {"logged_out": True}
 
 

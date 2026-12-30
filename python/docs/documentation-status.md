@@ -9,7 +9,7 @@
 | [프로젝트 안내](../README.md) | `start.sh`, `mai.sh`, `mai/app/runtime.py` | 일반/Lite, 로컬·클라우드, Memory 분리, 주요 문서 링크 |
 | [저장소 루트 안내](../../README.md) | Python 현행 실행 경로 | Rust 실험과 실제 Python 운용 구분 |
 | [클라우드 모델](cloud-model-providers.md) | `cloud_api.py`, `runtime.py`, `restart_mai.py` | OpenRouter 목록, Lite 기본 모델 및 모드 보존 |
-| [음성 입력](voice-stt.md) | `voice.py`, `server.py`, UI | 설정 우선순위, 0.50 기준, 계정별 최대 5개 프로필, Web Speech의 검증된 작업·TTS 중 끼어들기 |
+| [음성 입력](voice-stt.md) | `voice.py`, `server.py`, UI | 설정 우선순위, Web Speech 기본, 0.40 기준, 계정별 최대 5개 프로필, Web Speech의 검증된 작업·TTS 중 끼어들기 |
 | [회귀 테스트](testing.md) | `tests/` | Node 기반 실제 동작 및 Lite 회귀 테스트 |
 | [설치 안내](../setup.md) | `mai.sh`, `mai.ps1`, `settings.yaml` | 최초 설치부터 일반/Lite 선택, `MAI_MEMORY`, 모델 호출 500초, 기본 검증 OFF |
 | [Portable](../portable/README.md) | `portable/` 실행기·카탈로그 | 단일 모델 상주, 운영체제별 런타임, Memory 별도 복제 |
