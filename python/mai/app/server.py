@@ -430,10 +430,15 @@ async def voice_config(authorization: str | None = Header(default=None)) -> dict
     provider = os.environ.get("VOICE_STT_PROVIDER", "web_speech")
     if provider not in {"local", "web_speech"}:
         raise ValueError("VOICE_STT_PROVIDER must be local or web_speech")
-    voice = _voice() if provider == "local" else None
+    voice = _voice()
     config = {
         "stt_provider": provider,
-        "silence_seconds": voice.silence_seconds if voice else float(os.environ.get("VOICE_SILENCE_SECONDS", "5")),
+        "silence_seconds": voice.silence_seconds,
+        # Applies only when the browser selects local STT, including Web Speech startup fallback.
+        "local_voice_profile": {
+            "enrolled": voice.enrolled(principal.db_id),
+            "enrollment_min_speech_seconds": voice.enrollment_min_speech_seconds,
+        },
         # Web Speech startup may fail in-browser; local capture needs these
         # exact server limits even if the preferred provider is Web Speech.
         "max_recording_seconds": MAX_RECORDING_SECONDS,
@@ -458,6 +463,22 @@ async def voice_activity(
     return {"speech_start_seconds": start, "speech_end_seconds": end}
 
 
+@app.post("/voice/enroll")
+async def voice_enroll(
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+) -> dict[str, bool]:
+    _, principal = _principal_from_authorization(authorization)
+    if principal.role is not AccessRole.OWNER:
+        raise HTTPException(403, "voice input is restricted to the owner")
+    recording = await file.read(MAX_RECORDING_BYTES + 1)
+    if len(recording) > MAX_RECORDING_BYTES:
+        raise HTTPException(413, "voice recording exceeds 20 MB")
+    from starlette.concurrency import run_in_threadpool
+    await run_in_threadpool(_voice().enroll, principal.db_id, recording)
+    return {"enrolled": True}
+
+
 @app.post("/voice/transcribe")
 async def voice_transcribe(
     file: UploadFile = File(...),
@@ -470,7 +491,7 @@ async def voice_transcribe(
     if len(recording) > MAX_RECORDING_BYTES:
         raise HTTPException(413, "voice recording exceeds 20 MB")
     from starlette.concurrency import run_in_threadpool
-    return {"text": await run_in_threadpool(_voice().transcribe, recording)}
+    return {"text": await run_in_threadpool(_voice().transcribe_verified, principal.db_id, recording)}
 
 
 @app.get("/models")

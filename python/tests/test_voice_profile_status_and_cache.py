@@ -8,7 +8,7 @@ from mai.app.access import AccessPrincipal, AccessRole
 from mai.app.voice import VoiceService
 
 
-def test_local_voice_config_does_not_expose_or_require_voice_enrollment(tmp_path, monkeypatch):
+def test_local_voice_config_uses_stable_profile_identity(tmp_path, monkeypatch):
     from mai.app import server
 
     monkeypatch.setenv("VOICE_PROFILE_DIR", str(tmp_path))
@@ -26,14 +26,19 @@ def test_local_voice_config_does_not_expose_or_require_voice_enrollment(tmp_path
     assert config["max_recording_bytes"] > 0
     assert "profile_directory" not in config
     assert "profile_path" not in config
-    assert "enrolled" not in config
+    assert config["local_voice_profile"] == {"enrolled": False, "enrollment_min_speech_seconds": 3.0}
     assert list(tmp_path.iterdir()) == []
+    service._profile_path("stable-owner").touch()
+    config = asyncio.run(server.voice_config(authorization="Bearer owner-token"))
+    assert config["local_voice_profile"]["enrolled"] is True
 
 
 def test_web_speech_does_not_require_voice_enrollment(tmp_path, monkeypatch):
     from mai.app import server
 
     monkeypatch.setenv("VOICE_STT_PROVIDER", "web_speech")
+    monkeypatch.setenv("VOICE_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "_voice_service", VoiceService())
     monkeypatch.setattr(
         server, "_auth_sessions",
         {"owner-token": AccessPrincipal(user_id="owner", db_id="owner", role=AccessRole.OWNER)},
@@ -42,7 +47,7 @@ def test_web_speech_does_not_require_voice_enrollment(tmp_path, monkeypatch):
     assert config["stt_provider"] == "web_speech"
     assert "profile_directory" not in config
     assert "profile_path" not in config
-    assert "enrolled" not in config
+    assert config["local_voice_profile"]["enrolled"] is False
 
 
 def test_mobile_voice_script_cache_is_busted_by_content_digest():

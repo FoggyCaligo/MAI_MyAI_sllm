@@ -5,14 +5,14 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'mai/app/static/voice-input.js'), 'utf8');
 
-async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false}) {
+async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false}) {
   const nodes = new Map();
   const listeners = {};
   const contexts = [];
   const recordingLengths = [];
   const sampleRate = 8000;
   let resolveFirstChunk;
-  let sent = 0, transcribed = 0, microphoneStarts = 0;
+  let sent = 0, transcribed = 0, microphoneStarts = 0, enrolled = !needsEnrollment, enrollCalls = 0;
   const elt = id => {
     if (!nodes.has(id)) {
       nodes.set(id, {
@@ -57,7 +57,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async fetch(url, options) {
       let data;
       if (url === '/voice/config') {
-        data = {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024};
+        data = {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, enrollment_min_speech_seconds: 3}};
       } else if (url === '/voice/activity') {
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length <= 8 * sampleRate, 'VAD uses a bounded audio window');
@@ -67,12 +67,26 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
           speech_start_seconds: first < 0 ? null : first / sampleRate,
           speech_end_seconds: last < 0 ? null : (last + 1) / sampleRate,
         };
+      } else if (url === '/voice/enroll') {
+        const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
+        assert.ok(audio.length >= 3 * sampleRate);
+        enrolled = true;
+        enrollCalls++;
+        data = {enrolled: true};
       } else if (url === '/voice/transcribe') {
         transcribed++;
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         recordingLengths.push(audio.length);
         assert.ok(audio.length <= 120 * sampleRate, 'A transcription chunk must meet the server time limit');
         assert.ok(audio[0], 'The first chunk must start with the detected speech');
+        if (invalidEmbeddingFirst && transcribed === 1) {
+          return {ok: false, status: 422, headers: {get: () => 'application/json'},
+            async json() {return {detail: {code: 'speaker_embedding_invalid'}};}};
+        }
+        if (mismatchFirst && transcribed === 1) {
+          return {ok: false, status: 403, headers: {get: () => 'application/json'},
+            async json() {return {detail: {code: 'speaker_mismatch'}};}};
+        }
         if (emptyFirst && transcribed === 1) {
           return {
             ok: false, status: 422,
@@ -109,6 +123,21 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
 
   elt('mic-btn').handlers.click();
   await flush();
+  if (needsEnrollment) {
+    assert.equal(microphoneStarts, 0);
+    assert.equal(elt('voice-enroll-btn').hidden, false);
+    elt('voice-enroll-btn').handlers.click();
+    await flush();
+    assert.equal(microphoneStarts, 1);
+    await feedSeconds(contexts[0], 4, true);
+    await feedSeconds(contexts[0], 5);
+    assert.equal(enrollCalls, 1);
+    assert.equal(transcribed, 0);
+    assert.equal(sent, 0);
+    assert.equal(elt('voice-enroll-btn').hidden, true);
+    assert.equal(elt('mic-btn').classList.active, false);
+    return;
+  }
   assert.equal(microphoneStarts, 1);
   if (longSpeech) {
     const context = contexts[0];
@@ -165,6 +194,9 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
 
 (async () => {
   await scenario({emptyFirst: true});
+  await scenario({mismatchFirst: true});
+  await scenario({invalidEmbeddingFirst: true});
+  await scenario({needsEnrollment: true});
   await scenario({longSpeech: true});
   await scenario({longSpeech: true, failSecond: true});
   await scenario({longSpeech: true, stopWhileTranscribing: true});

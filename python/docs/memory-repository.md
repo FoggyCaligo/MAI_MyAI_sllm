@@ -36,7 +36,7 @@ git clone https://github.com/FoggyCaligo/MAI_MEMORY.git MAI_MEMORY
 ```
 
 - SQLite 파일은 `sqlite3.Connection.backup`으로 복사한다.
-- 다른 데이터 파일도 하위 경로를 유지해 복사한다. 과거 `voice_profiles/` 백업은 이전 도구에서 복사될 수 있지만 MAI는 더 이상 사용하지 않는다.
+- 다른 데이터 파일도 하위 경로를 유지해 복사한다. 기존 `voice_profiles/` 백업은 로컬 화자 검증에 재사용할 수 있으므로 보존한다.
 - 기존 `data/` 폴더는 그대로 남긴다.
 - 목적지에 같은 이름이 이미 존재하면 **실행 전에 실패**한다. Memory 저장소에 `memory.sqlite3`가 이미 있다면 기존 두 DB 중 어떤 데이터를 유지·병합할지 직접 결정해야 한다. 덮어쓰기 옵션은 제공하지 않는다.
 
