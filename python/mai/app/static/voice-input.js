@@ -54,6 +54,7 @@
   let modeRevision = 0;
   let webRecognition = null;
   let enrollmentFull = false;
+  let voiceProfileEnrolled = false;
   let monitorWanted = false;
   let waitingForWebAnswer = false;
   let pageSuspended = Boolean(document.hidden);
@@ -62,6 +63,7 @@
 
   function showEnrollment(profile) {
     if (typeof profile?.enrolled !== 'boolean') throw new Error('Invalid local voice profile configuration.');
+    voiceProfileEnrolled = profile.enrolled;
     // Older running server versions only support one registration.
     if (profile.count === undefined && profile.max_profiles === undefined) {
       enroll.hidden = profile.enrolled;
@@ -268,6 +270,19 @@
     setStatus('Listening · sends after the configured pause');
   }
 
+  function suspendWebSpeechForPlayback() {
+    if (!webRecognition) return false;
+    const recognition = webRecognition;
+    webRecognition = null;
+    // A browser recognizer cannot reliably distinguish speaker playback from a person.
+    // Aborting it also discards partial TTS echoes instead of submitting them as chat.
+    recognition.onresult = null;
+    recognition.onend = null;
+    recognition.onerror = null;
+    recognition.abort();
+    return true;
+  }
+
   function resumeAfterAnswer() {
     if (!voiceMode || currentUtterance) return;
     monitorWanted = false;
@@ -328,6 +343,13 @@
       stopTts();
       const utterance = new SpeechSynthesisUtterance(message);
       currentUtterance = utterance;
+      const interruptedWebSpeech = suspendWebSpeechForPlayback();
+      // During playback, interruptions must use the enrolled-speaker monitor,
+      // never an unverified browser transcription of MAI's own speech.
+      if (interruptedWebSpeech && voiceMode && voiceProfileEnrolled && !active && !finishingCapture) {
+        monitorWanted = true;
+        void start(false, '', true);
+      }
       utterance.lang = 'ko-KR';
       utterance.rate = 1;
       if (selectedVoiceURI) {
@@ -667,7 +689,8 @@
   }
 
   async function start(enrolling = false, retryNotice = "", interruptOnly = false) {
-    if (starting || active || finishingCapture || webRecognition || !voiceMode || pageSuspended || document.hidden) return;
+    if (starting || active || finishingCapture || webRecognition || !voiceMode || pageSuspended || document.hidden ||
+        (currentUtterance && !interruptOnly && !enrolling)) return;
     const revision = modeRevision;
     starting = true;
     try {
@@ -678,7 +701,7 @@
       if (!Number.isFinite(config.silence_seconds) || config.silence_seconds < 1 || config.silence_seconds > 120) {
         throw new Error('Invalid VOICE_SILENCE_SECONDS setting.');
       }
-      if (!voiceMode || revision !== modeRevision) return;
+      if (!voiceMode || revision !== modeRevision || (currentUtterance && !interruptOnly && !enrolling)) return;
       showEnrollment(config.local_voice_profile);
       let webSpeechStartupError = null;
       if (interruptOnly && (!monitorWanted || !config.local_voice_profile.enrolled)) return;

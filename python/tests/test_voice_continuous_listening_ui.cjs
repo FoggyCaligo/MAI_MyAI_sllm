@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'mai/app/static/voice-input.js'), 'utf8');
 
-async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false, bargeIn = false, webBargeIn = false, tabResume = false, slowBacklog = false}) {
+async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false, bargeIn = false, webBargeIn = false, webPlayback = false, tabResume = false, slowBacklog = false}) {
   const nodes = new Map();
   const listeners = {};
   const contexts = [];
@@ -57,7 +57,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   }
   const sandbox = {
     document: {hidden: false, getElementById: elt, addEventListener(name, callback) {listeners[name] = callback;}, createElement() {return {set innerHTML(value) {this.textContent = value;}, querySelectorAll() {return [];}};}},
-    window: bargeIn || webBargeIn ? {SpeechRecognition, speechSynthesis: {cancel() {cancelledSpeech++;}, speak(value) {utterances.push(value);}}} : {},
+    window: bargeIn || webBargeIn || webPlayback ? {SpeechRecognition, speechSynthesis: {cancel() {cancelledSpeech++;}, speak(value) {utterances.push(value);}}} : {},
     setTimeout, clearTimeout,
     SpeechSynthesisUtterance: class {}, renderMarkdown: text => text,
     AudioContext, AbortController, Blob, FormData, Float32Array, ArrayBuffer, DataView,
@@ -70,7 +70,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async fetch(url, options) {
       let data;
       if (url === '/voice/config') {
-        data = {stt_provider: webBargeIn ? 'web_speech' : 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, count: profileCount, max_profiles: 5, enrollment_min_speech_seconds: 3}};
+        data = {stt_provider: webBargeIn || webPlayback ? 'web_speech' : 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, count: profileCount, max_profiles: 5, enrollment_min_speech_seconds: 3}};
       } else if (url === '/voice/activity') {
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length <= 8 * sampleRate, 'VAD uses a bounded audio window');
@@ -175,6 +175,23 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(enrollCalls, 2);
     assert.equal(elt('voice-enroll-btn').textContent, 'Add voice (2/5)');
     assert.equal(sent, 0);
+    return;
+  }
+  if (webPlayback) {
+    assert.equal(recognitions.length, 1);
+    assert.equal(microphoneStarts, 0);
+    const browserRecognizer = recognitions[0];
+    listeners['mai:answer-complete']({detail: {text: 'MAI 음성 출력'}});
+    await flush();
+    assert.equal(utterances.length, 1);
+    assert.equal(browserRecognizer.aborted, true, 'Web Speech must stop before MAI reads its answer');
+    assert.equal(browserRecognizer.onresult, null, 'Stale TTS transcript callbacks must be detached');
+    assert.equal(sent, 0, 'MAI output must not send a new user message');
+    assert.equal(microphoneStarts, 1, 'An enrolled speaker can still interrupt playback');
+    utterances.at(-1).onend();
+    await flush();
+    assert.equal(recognitions.length, 2, 'Ordinary Web Speech resumes after playback');
+    elt('mic-btn').handlers.click();
     return;
   }
   if (webBargeIn) {
@@ -355,6 +372,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   await scenario({otherSpeaker: true});
   await scenario({bargeIn: true});
   await scenario({webBargeIn: true});
+  await scenario({webPlayback: true});
   await scenario({tabResume: true});
   await scenario({slowBacklog: true});
   await scenario({longSpeech: true});
