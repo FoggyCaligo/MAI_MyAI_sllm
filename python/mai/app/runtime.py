@@ -158,7 +158,7 @@ class MAIRuntime:
         if max_inline_tool_result_chars < 1024:
             raise ValueError("max_inline_tool_result_chars must be >= 1024")
         self.download_links = DownloadLinkStore()
-        self.cwd = cwd
+        self.cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd()
         if llm_backend != "llamacpp":
             raise ValueError("LLM_BACKEND must be llamacpp")
         self.llm_backend = llm_backend
