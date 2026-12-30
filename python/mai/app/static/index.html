@@ -374,7 +374,24 @@
   function syncSendButton(){const hasMessage=Boolean($input.value.trim()) || clipboardImages.length > 0;const stopping=Boolean(activeChat&&!hasMessage);setMaiIconButton($send,stopping?'square':'send',stopping?'Stop':'Send');$send.classList.toggle('stop-mode',stopping);$send.disabled=!activeChat&&!hasMessage;}
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
   function renderInline(value) {
-    let text=escapeHtml(value); text=text.replace(/`([^`]+)`/g,'<code>$1</code>'); text=text.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>'); text=text.replace(/\*([^*]+)\*/g,'<em>$1</em>'); text=text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'); return text;
+    const source=String(value), out=[];
+    // 지원하는 인라인 Markdown과 속성 없는 HTML 줄바꿈만 해석한다.
+    // 코드와 링크 주소를 포함한 나머지 문자는 이스케이프한다.
+    const tokens=/(?:`(?<code>[^`]+)`)|(?:\[(?<label>[^\]]+)\]\((?<url>https?:\/\/[^\s)]+)\))|(?:\*\*(?<strong>[^*]+)\*\*)|(?:\*(?<em>[^*]+)\*)|(?<escapedBreak>\\<br[ \t]*\/?>)|(?<lineBreak><br[ \t]*\/?>)/gi;
+    let offset=0;
+    for(const match of source.matchAll(tokens)){
+      out.push(escapeHtml(source.slice(offset,match.index)));
+      const groups=match.groups;
+      if(groups.code)out.push('<code>'+escapeHtml(groups.code)+'</code>');
+      else if(groups.url)out.push('<a href="'+escapeHtml(groups.url)+'" target="_blank" rel="noopener noreferrer">'+renderInline(groups.label)+'</a>');
+      else if(groups.strong)out.push('<strong>'+renderInline(groups.strong)+'</strong>');
+      else if(groups.em)out.push('<em>'+renderInline(groups.em)+'</em>');
+      else if(groups.escapedBreak)out.push(escapeHtml(groups.escapedBreak.slice(1)));
+      else out.push('<br>');
+      offset=match.index+match[0].length;
+    }
+    out.push(escapeHtml(source.slice(offset)));
+    return out.join('');
   }
   function splitTableRow(line) {
     const cells=[]; let cell='', ticks=0;
