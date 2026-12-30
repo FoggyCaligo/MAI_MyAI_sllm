@@ -52,6 +52,12 @@ sandbox.scrollToAnswerStart(answer);
 flush();
 assert.equal(host.scrollTop,778);
 assert.equal(calls.at(-1).behavior,'instant');
+// Late progress callbacks may not restart bottom following after completion.
+const finalScrollCalls=calls.length;
+sandbox.scrollToBottom();
+flush();
+assert.equal(calls.length,finalScrollCalls);
+assert.equal(host.scrollTop,778);
 
 // An automatic history rebuild with the same message count must preserve
 // the user's current position, including an offset inside a long answer.
