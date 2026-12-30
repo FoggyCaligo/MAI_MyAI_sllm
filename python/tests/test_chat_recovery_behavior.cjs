@@ -13,7 +13,7 @@ const flush = async () => { for (let i=0;i<12;i++) await new Promise(r=>setImmed
 const key = 'MAI:pending-chat-job';
 
 function harness(fetch) {
-  const rows=[], requests=[], storage=new Map(), events=[];
+  const rows=[], requests=[], storage=new Map(), events=[], answerScrolls=[], historyScrolls=[];
   let created=0, cleared=0;
   const makeRow = (jobId) => {
     const row={dataset:jobId?{chatJobId:jobId}:{},isConnected:true,remove(){
@@ -38,9 +38,11 @@ function harness(fetch) {
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},
     state:{token:'token',userId:'owner'},authHeaders:()=>({}),
     setTimeout,clearTimeout,setInterval(fn){sandbox.interval=fn;},
-    addThinking(){created++;return makeRow();},addMessage(){return makeRow();},console};
+    addThinking(){created++;return makeRow();},addMessage(){return makeRow();},
+    captureChatScroll:()=>({count:rows.length}),restoreHistoryScroll:(before,rendered)=>historyScrolls.push({before,rendered}),
+    scrollToAnswerStart:pending=>answerScrolls.push(pending),console};
   vm.runInNewContext(source,sandbox);
-  return {window,rows,requests,storage,events,makeRow,interval:()=>sandbox.interval(),
+  return {window,rows,requests,storage,events,answerScrolls,historyScrolls,makeRow,interval:()=>sandbox.interval(),
     counts:()=>({created,cleared})};
 }
 
@@ -90,6 +92,9 @@ async function terminalRecovery(status) {
   const payload=status==='completed'?{answer:'done'}:{detail:status};
   terminal.resolve({status,response:payload}); await flush();
   assert.equal(h.storage.has(key),false,'terminal job storage is cleared');
+  assert.equal(h.answerScrolls.length,1,'복구된 답변/오류의 시작 위치로 한 번 이동해야 한다');
+  assert.equal(h.answerScrolls[0].row,pending.row);
+  assert.equal(h.historyScrolls.at(-1).before.count,2,'후속 기록 동기화가 기존 스크롤 상태를 전달해야 한다');
   if(status==='completed') {
     assert.equal(pending.bubble.innerHTML,'done');
     assert.equal(h.events.filter(e=>e.type==='mai:answer-complete').length,1);
@@ -106,3 +111,4 @@ async function terminalRecovery(status) {
   for(const status of ['completed','failed','cancelled'])await terminalRecovery(status);
   console.log('Foreground, stale history, and terminal recovery behavior passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});
+

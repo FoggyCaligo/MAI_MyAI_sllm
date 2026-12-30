@@ -50,7 +50,7 @@
     #remote-error { color:var(--danger); font-size:12px; white-space:pre-wrap; }
     #remote-status { color:var(--text); font-size:12px; }
 
-    #messages { flex:1; min-height:0; overflow-y:auto; padding:22px 18px; display:flex; flex-direction:column; gap:16px; scroll-behavior:smooth; }
+    #messages { flex:1; min-height:0; overflow-y:auto; padding:22px 18px; display:flex; flex-direction:column; gap:16px; scroll-behavior:auto; }
     #messages::-webkit-scrollbar { width:5px; } #messages::-webkit-scrollbar-thumb { background:var(--border); border-radius:6px; }
     #empty-state { margin:auto; color:var(--text-dim); text-align:center; user-select:none; }
     #empty-state .big { color:var(--accent); font-size:34px; font-weight:700; margin-bottom:8px; }
@@ -376,7 +376,56 @@
   function authHeaders(extra={}) { return state.token ? {...extra, Authorization:`Bearer ${state.token}`} : extra; }
   function isNearBottom(){return $messages.scrollHeight-$messages.scrollTop-$messages.clientHeight<=64;}
   $messages.addEventListener('scroll',()=>{stickToBottom=isNearBottom();},{passive:true});
-  function scrollToBottom(behavior='smooth',force=false){if(!force&&!stickToBottom)return;if(force)stickToBottom=true;requestAnimationFrame(()=>{$messages.scrollTo({top:$messages.scrollHeight,behavior});});}
+  let chatScrollFrame=null;
+  function cancelChatScroll(){
+    if(chatScrollFrame!==null)cancelAnimationFrame(chatScrollFrame);
+    chatScrollFrame=null;
+  }
+  function scrollToBottom(behavior='smooth',force=false){
+    if(!force&&!stickToBottom)return;
+    if(force)stickToBottom=true;
+    cancelChatScroll();
+    chatScrollFrame=requestAnimationFrame(()=>{
+      chatScrollFrame=null;
+      if(force||stickToBottom)$messages.scrollTo({top:$messages.scrollHeight,behavior});
+    });
+  }
+  function messageViewportTop(){
+    return $messages.getBoundingClientRect().top+$messages.clientTop;
+  }
+  function scrollToMessageOffset(element,offset){
+    if(!element?.isConnected)return;
+    cancelChatScroll();
+    stickToBottom=false;
+    const top=$messages.scrollTop+element.getBoundingClientRect().top-messageViewportTop()-offset;
+    $messages.scrollTo({top:Math.max(0,top),behavior:'instant'});
+  }
+  function scrollToAnswerStart(rendered){
+    const padding=parseFloat(getComputedStyle($messages).paddingTop)||0;
+    scrollToMessageOffset(rendered?.bubble,padding);
+  }
+  function captureChatScroll(){
+    const rows=Array.from($messages.querySelectorAll('.msg-row'));
+    const viewportTop=messageViewportTop();
+    const index=rows.findIndex(row=>row.getBoundingClientRect().bottom>viewportTop);
+    return {
+      count:rows.length,
+      pending:Boolean(rows.at(-1)?.querySelector('.loader')),
+      index,
+      offset:index<0?0:rows[index].getBoundingClientRect().top-viewportTop,
+    };
+  }
+  function restoreHistoryScroll(previous,rendered){
+    const latest=rendered.at(-1);
+    if(!latest){cancelChatScroll();return;}
+    const newMessage=rendered.length>previous.count||previous.pending;
+    if(newMessage){
+      if(latest.role==='mai')scrollToAnswerStart(latest);
+      else scrollToBottom('auto',true);
+    }else if(previous.index>=0&&previous.index<rendered.length){
+      scrollToMessageOffset(rendered[previous.index].row,previous.offset);
+    }
+  }
   function syncSendButton(){const hasMessage=Boolean($input.value.trim()) || clipboardImages.length > 0;const stopping=Boolean(activeChat&&!hasMessage);setMaiIconButton($send,stopping?'square':'send',stopping?'Stop':'Send');$send.classList.toggle('stop-mode',stopping);$send.disabled=!activeChat&&!hasMessage;}
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
   function renderInline(value) {
@@ -497,7 +546,7 @@
     element.textContent = timestamp.toLocaleString(undefined, {dateStyle:'short',timeStyle:'medium'});
     element.title=timestamp.toISOString();
   }
-  function addMessage(role,text,attachments=[],createdAt=null) {
+  function addMessage(role,text,attachments=[],createdAt=null,autoScroll=true) {
     removeEmpty();
     const row=document.createElement('div');row.className=`msg-row ${role}`;
     const avatar=document.createElement('div');avatar.className=`avatar ${role}`;
@@ -514,7 +563,7 @@
     } else bubble.innerHTML=renderMarkdown(text);
     wrap.appendChild(bubble);row.append(avatar,wrap);$messages.appendChild(row);
     setMessageTime({wrap},createdAt);
-    scrollToBottom('smooth',role==='user');return{row,wrap,bubble};
+    if(autoScroll)scrollToBottom('smooth',role==='user');return{row,wrap,bubble};
   }
   function renderUnverifiedAnswer(bubble, payload) {
     bubble.classList.add('error');
@@ -548,7 +597,7 @@
   }
   function addThinking(){const pending=addMessage('mai','');pending.bubble.innerHTML='<div class="loader" aria-label="Thinking"><span></span><span></span><span></span></div>';scrollToBottom();return pending;}
   function markInterrupted(pending){if(!pending||pending.finalized)return;pending.bubble.classList.remove('error');pending.bubble.innerHTML='<div class="interrupted">Interrupted · switched to new message</div>';}
-  function renderToolLog(wrap,tools,rounds,model){const diag=document.createElement('div');diag.className='diagnostics';diag.dataset.modelId=String(model||'unknown');diag.dataset.modelRounds=String(rounds);diag.textContent=`${modelDisplayName(model)} · rounds: ${rounds}`;wrap.appendChild(diag);if(!tools.length)return;const details=document.createElement('details');details.className='tool-log';const summary=document.createElement('summary');summary.textContent=`tool log · ${tools.length} call${tools.length===1?'':'s'}`;details.appendChild(summary);const entries=document.createElement('div');entries.className='tool-log-entries';tools.forEach(tool=>{const entry=document.createElement('details');entry.className='tool-entry';entry.name='mai-tool-log-exclusive';const head=document.createElement('summary');head.className='tool-head';const name=document.createElement('span');name.textContent=tool.name;const status=document.createElement('span');status.textContent=tool.ok?'ok':(tool.error_type||'failed');if(!tool.ok)status.className='tool-failed';head.append(name,status);const args=document.createElement('div');args.className='tool-args';args.textContent=JSON.stringify(tool.arguments,null,2);entry.append(head,args);if(tool.result){const result=document.createElement('div');result.className='tool-result';result.textContent=tool.result;entry.appendChild(result);}entries.appendChild(entry);});details.appendChild(entries);wrap.appendChild(details);scrollToBottom();}
+  function renderToolLog(wrap,tools,rounds,model){const diag=document.createElement('div');diag.className='diagnostics';diag.dataset.modelId=String(model||'unknown');diag.dataset.modelRounds=String(rounds);diag.textContent=`${modelDisplayName(model)} · rounds: ${rounds}`;wrap.appendChild(diag);if(!tools.length)return;const details=document.createElement('details');details.className='tool-log';const summary=document.createElement('summary');summary.textContent=`tool log · ${tools.length} call${tools.length===1?'':'s'}`;details.appendChild(summary);const entries=document.createElement('div');entries.className='tool-log-entries';tools.forEach(tool=>{const entry=document.createElement('details');entry.className='tool-entry';entry.name='mai-tool-log-exclusive';const head=document.createElement('summary');head.className='tool-head';const name=document.createElement('span');name.textContent=tool.name;const status=document.createElement('span');status.textContent=tool.ok?'ok':(tool.error_type||'failed');if(!tool.ok)status.className='tool-failed';head.append(name,status);const args=document.createElement('div');args.className='tool-args';args.textContent=JSON.stringify(tool.arguments,null,2);entry.append(head,args);if(tool.result){const result=document.createElement('div');result.className='tool-result';result.textContent=tool.result;entry.appendChild(result);}entries.appendChild(entry);});details.appendChild(entries);wrap.appendChild(details);}
 
   function renderVerificationRejections(wrap, rejections) {
     if (!Array.isArray(rejections) || !rejections.length) return;
@@ -709,7 +758,7 @@
           markInterrupted(interrupted.pending);
         }
       }finally{replacingChat=false;}
-      syncSendButton();$input.focus();
+      syncSendButton();$input.focus({preventScroll:true});
     }
     return;
   }if(replacingChat)return;
@@ -747,7 +796,7 @@
       uploadingClipboardImages = false;
     }
   }
-  const attachments=pendingUploadedImages.splice(0);addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(res.status===401){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToBottom();return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToBottom();}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToBottom();}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus();}});
+  const attachments=pendingUploadedImages.splice(0);addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(res.status===401){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
   $input.addEventListener('input',()=>{$input.style.height='auto';$input.style.height=`${Math.min($input.scrollHeight,150)}px`;syncSendButton();});
   $input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();$form.requestSubmit();}});
   syncSendButton();
@@ -757,3 +806,4 @@
 <script src="/static/voice-input.js"></script>
 </body>
 </html>
+

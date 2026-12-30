@@ -160,6 +160,7 @@
       if (typeof renderToolLog === 'function') {
         renderToolLog(pending.wrap, result.tools || [], result.model_rounds || 0, result.model || 'unknown');
       }
+      scrollToAnswerStart(pending);
       localStorage.removeItem(storageKey);
       return true;
     } catch (_) {
@@ -289,6 +290,8 @@
     const signature = JSON.stringify([state?.userId || null, normalized]);
     if (signature === renderedHistorySignature) return;
 
+    const previousScroll = captureChatScroll();
+    const renderedRows = [];
     if (typeof releaseImageObjectUrls === 'function') releaseImageObjectUrls();
     host.replaceChildren();
     if (!normalized.length) {
@@ -303,11 +306,15 @@
       host.appendChild(empty);
     } else {
       normalized.forEach(message => {
-        if (message?.role === 'user') addMessage('user', String(message.content || ''), Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : [],message?.created_at);
+        if (message?.role === 'user') {
+          const rendered = addMessage('user', String(message.content || ''), Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : [], message?.created_at, false);
+          renderedRows.push({...rendered, role: 'user'});
+        }
         if (message?.role === 'assistant') {
           const metadata = message?.metadata;
           const isError = metadata?.kind === 'error';
-          const rendered = addMessage('mai', isError ? '' : String(message.content || ''), [], message?.created_at);
+          const rendered = addMessage('mai', isError ? '' : String(message.content || ''), [], message?.created_at, false);
+          renderedRows.push({...rendered, role: 'mai'});
           if (isError) {
             rendered.bubble.classList.add('error');
             const prefix = metadata.error_type ? `${metadata.error_type}: ` : '';
@@ -329,7 +336,7 @@
       });
     }
     renderedHistorySignature = signature;
-    if (typeof scrollToBottom === 'function') scrollToBottom('auto', true);
+    restoreHistoryScroll(previousScroll, renderedRows);
   }
 
   async function syncPersistentHistory(signal) {
@@ -592,8 +599,9 @@
           if (typeof setMessageTime === 'function') setMessageTime(pending);
           if (typeof renderToolLog === 'function') renderToolLog(pending.wrap, data.tools || [], data.model_rounds || 0, data.model || 'unknown');
         } else if (typeof addMessage === 'function') {
-          addMessage('mai', data.answer || '');
+          pending = addMessage('mai', data.answer || '', [], null, false);
         }
+        if (pending) scrollToAnswerStart(pending);
         document.dispatchEvent(new CustomEvent('mai:answer-complete', {detail: {text: data.answer || ''}}));
         renderedHistorySignature = null;
       } else if (pending) {
@@ -605,6 +613,7 @@
           pending.bubble.textContent = `Error: ${prefix}${data.detail || 'Could not recover chat job.'}`;
         }
         if (typeof renderToolLog === 'function') renderToolLog(pending.wrap, data.tools || [], data.model_rounds || 0, data.model || 'unknown');
+        scrollToAnswerStart(pending);
       }
     } catch (error) {
       if (!readController.signal.aborted) reportSyncFailure('Chat recovery connection failed', error);
@@ -620,7 +629,6 @@
         retryRecoveryOnRelease = false;
         if (document.visibilityState !== 'hidden') void recoverPendingJob();
       }
-      if (typeof scrollToBottom === 'function') scrollToBottom();
     }
   }
 
@@ -674,3 +682,4 @@
   setInterval(recoverPendingJob, 3000);
   recoverPendingJob();
 })();
+
