@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 import pytest
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
@@ -340,35 +341,48 @@ def test_google_http_error_is_not_empty_results():
         web_module._check_google_search_response("https://www.google.com/search", 503)
 
 
-def test_auto_browser_provider_order_and_diagnostics(monkeypatch):
+def test_auto_search_returns_first_results_without_waiting_for_other_providers(monkeypatch):
     monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
-    calls = []
+    started = threading.Barrier(3)
+    release = threading.Event()
+    other_finished = threading.Event()
+    ddgs_finished = threading.Event()
 
     def search(query, maximum, provider):
-        calls.append(provider)
+        started.wait(timeout=3)
         if provider == "bing":
-            raise TimeoutError("visible results unavailable")
-        return {"provider": "playwright_naver", "status": "results", "results": [{"rank": 1, "title": "Found", "url": "https://example.org"}]}
+            return {"provider": "playwright_bing", "status": "results",
+                    "results": [{"rank": 1, "title": "Found", "url": "https://example.org"}]}
+        try:
+            assert release.wait(timeout=3)
+            raise TimeoutError("slow provider")
+        finally:
+            other_finished.set()
+
+    def ddgs(*args):
+        started.wait(timeout=3)
+        try:
+            assert release.wait(timeout=3)
+            raise web_module._SearchSuperseded()
+        finally:
+            ddgs_finished.set()
 
     monkeypatch.setattr(web_module, "_chromium_search", search)
-    result = web_module.web_search("test news")
-    assert calls == ["bing", "naver"]
-    assert result["provider"] == "playwright_naver"
-    assert result["provider_attempts"][0]["failure_kind"] == "timeout"
-    assert result["provider_attempts"][1] == {"provider": "naver", "status": "results"}
-
-
-def test_auto_bing_success_does_not_call_other_providers(monkeypatch):
-    monkeypatch.setenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1")
-    calls = []
-
-    def search(query, maximum, provider):
-        calls.append(provider)
-        return {"provider": "playwright_bing", "status": "results", "results": []}
-
-    monkeypatch.setattr(web_module, "_chromium_search", search)
-    assert web_module.web_search("test news")["provider"] == "playwright_bing"
-    assert calls == ["bing"]
+    monkeypatch.setattr(web_module, "_ddgs_search", ddgs)
+    try:
+        result = web_module.web_search("test news")
+        assert result["provider"] == "playwright_bing"
+        assert result["provider_attempts"] == [
+            {"provider": "bing", "status": "results"},
+            {"provider": "naver", "status": "not_waited"},
+            {"provider": "ddgs", "status": "not_waited"},
+        ]
+        assert not other_finished.is_set()
+        assert not ddgs_finished.is_set()
+    finally:
+        release.set()
+        assert other_finished.wait(timeout=3)
+        assert ddgs_finished.wait(timeout=3)
 
 
 def test_explicit_provider_does_not_silently_switch(monkeypatch):
@@ -402,7 +416,7 @@ def test_auto_browser_failures_fall_back_to_ddgs_once(monkeypatch):
     monkeypatch.setattr(web_module, "_chromium_search", search)
     monkeypatch.setattr(web_module, "DDGS", EmptyDDGS)
     result = web_module.web_search("test news")
-    assert calls == ["bing", "naver", "ddgs"]
+    assert sorted(calls) == ["bing", "ddgs", "naver"]
     assert result["status"] == "no_results"
     assert [x["status"] for x in result["provider_attempts"]] == ["provider_error", "provider_error", "no_results"]
 
@@ -414,9 +428,10 @@ def test_unexpected_programming_error_not_hidden_by_another_provider(monkeypatch
         calls.append(provider)
         raise TypeError("implementation bug")
     monkeypatch.setattr(web_module, "_chromium_search", search)
+    monkeypatch.setattr(web_module, "_ddgs_search", lambda *args: {"status": "no_results", "results": []})
     with pytest.raises(TypeError, match="implementation bug"):
         web_module.web_search("test news")
-    assert calls == ["bing"]
+    assert "bing" in calls or "naver" in calls
 
 
 def test_bing_decodes_observed_redirect_and_deduplicates():
@@ -451,3 +466,4 @@ def test_browser_provider_cannot_return_empty_unrecognized_results():
 def test_naver_wrong_endpoint_is_not_a_successful_empty_search():
     with pytest.raises(web_module.SearchProviderProtocolError):
         web_module._check_browser_search_response("naver", "https://search.naver.com/other", 200)
+

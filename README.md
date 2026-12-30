@@ -3,7 +3,7 @@
 현재 실제 운용 및 기능 개발의 기준은 **Python 런타임(`python/`)**이다.
 일반 모드는 로컬 llama.cpp(GGUF)와 선택적 클라우드 모델을 지원하고,
 Lite 모드는 로컬 LLM 서버 없이 OpenRouter 등 클라우드 모델만 사용한다.
-이전 Rust 전환 실험의 기록은 Git 이력과 기존 Rust 자료에 보존되며 현재 Python 운용과 구분한다.
+이전 Rust 전환 실험 코드는 저장소에서 제거했으며, 기록은 Git 이력에 보존한다. 앞으로 개발은 Python을 기준으로 진행한다.
 
 ## 시작하기
 
@@ -41,3 +41,4 @@ Windows PowerShell에서는 `.\python\mai.ps1 setup -Lite`, `.\python\mai.ps1 st
 
 개인 대화, 기억, 음성 프로필 및 인증 정보는 공개 Git 저장소에 커밋하지 않는다.
 라이선스: [AGPL-3.0-only](LICENSE). 원저작자 표기는 [NOTICE](NOTICE)를 따른다.
+

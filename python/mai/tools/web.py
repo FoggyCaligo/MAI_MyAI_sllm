@@ -5,6 +5,7 @@ public HTTP(S) destinations and validates every redirect target before access.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import ipaddress
@@ -12,6 +13,9 @@ import os
 import logging
 import math
 import socket
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -22,6 +26,7 @@ from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .registry import ToolRegistry
+from .search_browser import SEARCH_BROWSER
 
 
 _LOG = logging.getLogger("uvicorn.error")
@@ -89,7 +94,7 @@ class WebFetchError(RuntimeError):
 class WebSearchInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, description="Web search query")
-    provider: WebSearchProvider = Field(default="auto", description="auto: Bing, then Naver, then DDGS on provider failure; or select a single provider explicitly")
+    provider: WebSearchProvider = Field(default="auto", description="auto: Bing, Naver and DDGS concurrently; return the first usable results; or select a single provider explicitly")
     max_results: int = Field(
         default=WEB_SEARCH_DEFAULT_RESULTS,
         ge=1,
@@ -237,64 +242,56 @@ def _check_browser_search_response(provider: str, url: str, status: int | None) 
         raise SearchProviderProtocolError(f"{provider} navigation did not return the search endpoint")
 
 
-def _chromium_search(query: str, max_results: int, provider: str) -> dict[str, object]:
+async def _chromium_search_async(query: str, max_results: int, provider: str) -> dict[str, object]:
     """Isolated browser search. Hidden or unrecognized results are not evidence."""
-    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
+    from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
     endpoint, parameter, selector = _BROWSER_SEARCH_ENDPOINTS[provider]
     params = {parameter: query}
     if provider in {"bing", "google"}:
         params["hl"] = "ko"
     try:
-        with sync_playwright() as playwright:
-            options = {"headless": True}
-            if os.getenv("MAI_PYTHON_CHROME_PATH"):
-                options["executable_path"] = os.environ["MAI_PYTHON_CHROME_PATH"]
-            browser = playwright.chromium.launch(**options)
-            try:
-                context = browser.new_context(accept_downloads=False, service_workers="block")
-                def authorize(route):
-                    try:
-                        _validate_public_url(route.request.url)
-                    except (ValueError, RuntimeError):
-                        route.abort()
-                    else:
-                        route.continue_()
-                context.route("**/*", authorize)
-                page = context.new_page()
-                response = page.goto(endpoint + "?" + urlencode(params),
-                                     wait_until="domcontentloaded", timeout=30000)
-                _check_browser_search_response(provider, page.url, response.status if response else None)
-                matching = page.locator(selector)
-                matching.first.wait_for(timeout=12000)
-                if provider == "naver":
-                    # Search-result title and description links are distinctly
-                    # marked by Naver's rendered component structure.
-                    rows = matching.evaluate_all("""nodes => {
-                        const summaries = new Map();
-                        for (const a of document.querySelectorAll('#main_pack a[data-heatmap-target=".link"]')) {
-                            const body = a.querySelector(':scope > span.sds-comps-text-type-body1');
-                            if (body && a.getClientRects().length && getComputedStyle(a).visibility === 'visible') {
-                                summaries.set(a.href, body.innerText);
-                            }
-                        }
-                        return nodes.map(a => ({
-                            title: a.querySelector(':scope > span.sds-comps-text-ellipsis-1').innerText,
-                            url: a.href, snippet: summaries.get(a.href) || ''
-                        }));
-                    }""")
-                elif provider == "bing":
-                    rows = matching.evaluate_all("""nodes => nodes.map(a => ({
-                        title: a.innerText, url: a.href,
-                        snippet: a.closest('li.b_algo')?.querySelector('.b_caption p')?.innerText || ''
-                    }))""")
+        async with SEARCH_BROWSER.context() as context:
+            async def authorize(route):
+                try:
+                    await asyncio.to_thread(_validate_public_url, route.request.url)
+                except (ValueError, RuntimeError):
+                    await route.abort()
                 else:
-                    rows = matching.evaluate_all(
-                        "nodes => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
-                    )
-                results = _browser_search_results(provider, rows, max_results)
-            finally:
-                browser.close()
+                    await route.continue_()
+            await context.route("**/*", authorize)
+            page = await context.new_page()
+            response = await page.goto(endpoint + "?" + urlencode(params),
+                                 wait_until="domcontentloaded", timeout=30000)
+            _check_browser_search_response(provider, page.url, response.status if response else None)
+            matching = page.locator(selector)
+            await matching.first.wait_for(timeout=12000)
+            if provider == "naver":
+                # Search-result title and description links are distinctly
+                # marked by Naver's rendered component structure.
+                rows = await matching.evaluate_all("""nodes => {
+                    const summaries = new Map();
+                    for (const a of document.querySelectorAll('#main_pack a[data-heatmap-target=".link"]')) {
+                        const body = a.querySelector(':scope > span.sds-comps-text-type-body1');
+                        if (body && a.getClientRects().length && getComputedStyle(a).visibility === 'visible') {
+                            summaries.set(a.href, body.innerText);
+                        }
+                    }
+                    return nodes.map(a => ({
+                        title: a.querySelector(':scope > span.sds-comps-text-ellipsis-1').innerText,
+                        url: a.href, snippet: summaries.get(a.href) || ''
+                    }));
+                }""")
+            elif provider == "bing":
+                rows = await matching.evaluate_all("""nodes => nodes.map(a => ({
+                    title: a.innerText, url: a.href,
+                    snippet: a.closest('li.b_algo')?.querySelector('.b_caption p')?.innerText || ''
+                }))""")
+            else:
+                rows = await matching.evaluate_all(
+                    "nodes => nodes.map(a => ({title:a.querySelector('h3').innerText,url:a.href}))"
+                )
+            results = _browser_search_results(provider, rows, max_results)
     except PlaywrightTimeoutError as exc:
         raise TimeoutError(f"{provider} visible search results timed out") from exc
     except PlaywrightError as exc:
@@ -302,6 +299,10 @@ def _chromium_search(query: str, max_results: int, provider: str) -> dict[str, o
     return {"query": query, "provider": f"playwright_{provider}", "results": results,
             "status": "results", "message": None, "search_scope": "requested_query",
             "suggested_next_action": None}
+
+
+def _chromium_search(query: str, max_results: int, provider: str) -> dict[str, object]:
+    return SEARCH_BROWSER.run(_chromium_search_async(query, max_results, provider))
 
 
 def _provider_attempt(provider: str, exc: Exception) -> dict[str, object]:
@@ -322,33 +323,132 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS, provid
         raise ValueError("MAI_WEB_SEARCH_REGION must be non-empty")
     if provider not in ("auto", "ddgs", *_BROWSER_SEARCH_ENDPOINTS):
         raise ValueError("Unsupported web search provider")
-    browser_error = None
-    attempts: list[dict[str, object]] = []
     browser_enabled = os.getenv("MAI_PYTHON_ENABLE_CHROMIUM_SEARCH", "1") != "0"
-    if provider in _BROWSER_SEARCH_ENDPOINTS and not browser_enabled:
-        raise ValueError("Browser search is disabled by configuration")
-    browser_providers = WEB_SEARCH_BROWSER_PROVIDERS if provider == "auto" else (
-        (provider,) if provider in _BROWSER_SEARCH_ENDPOINTS else ()
-    )
-    if browser_enabled:
-        for browser_provider in browser_providers:
-            try:
-                result = _chromium_search(clean_query, max_results, browser_provider)
-                result["provider_attempts"] = [*attempts, {"provider": browser_provider, "status": "results"}]
-                return result
-            except (SearchProviderBlockedError, SearchProviderProtocolError, TimeoutError) as exc:
-                attempts.append(_provider_attempt(browser_provider, exc))
-                browser_error = "; ".join(
-                    f"{a['provider']}: {a['cause_type']}: {a['cause_message']}" for a in attempts
-                )
-                _LOG.warning("Chromium search failed provider=%s: %s", browser_provider, exc)
-                if provider != "auto":
-                    raise WebSearchError(
-                        query=clean_query, page=None, completed_pages=0, original=exc,
-                        region=region, provider=browser_provider, chromium_error=browser_error,
-                        provider_attempts=attempts,
-                    ) from exc
+    if provider in _BROWSER_SEARCH_ENDPOINTS:
+        if not browser_enabled:
+            raise ValueError("Browser search is disabled by configuration")
+        try:
+            result = _chromium_search(clean_query, max_results, provider)
+        except (SearchProviderBlockedError, SearchProviderProtocolError, TimeoutError) as exc:
+            raise WebSearchError(
+                query=clean_query, page=None, completed_pages=0, original=exc,
+                region=region, provider=provider, chromium_error=f"{provider}: {type(exc).__name__}: {exc}",
+                provider_attempts=[_provider_attempt(provider, exc)],
+            ) from exc
+        result["provider_attempts"] = [{"provider": provider, "status": result["status"]}]
+        return result
+    if provider == "ddgs" or not browser_enabled:
+        return _ddgs_search(clean_query, max_results, region)
+    return _parallel_search(clean_query, max_results, region)
 
+
+# Bound concurrent work across requests. Do not create an unbounded executor per search.
+_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=12, thread_name_prefix="mai-web-search")
+
+
+class _SearchSuperseded(Exception):
+    """Another provider has already supplied the search result."""
+
+
+def _run_parallel_provider(provider: str, query: str, max_results: int, region: str,
+                           stop: threading.Event) -> dict[str, object]:
+    started = time.monotonic()
+    status = "provider_error"
+    try:
+        if stop.is_set():
+            raise _SearchSuperseded()
+        result = (_ddgs_search(query, max_results, region, stop) if provider == "ddgs"
+                  else _chromium_search(query, max_results, provider))
+        status = result["status"]
+        return result
+    except _SearchSuperseded:
+        status = "superseded"
+        raise
+    finally:
+        _LOG.info("MAI parallel search provider=%s status=%s elapsed_ms=%d",
+                  provider, status, int((time.monotonic() - started) * 1000))
+
+
+def _parallel_search(query: str, max_results: int, region: str) -> dict[str, object]:
+    providers = (*WEB_SEARCH_BROWSER_PROVIDERS, "ddgs")
+    stop = threading.Event()
+    futures = {
+        _SEARCH_EXECUTOR.submit(_run_parallel_provider, provider, query, max_results, region, stop): provider
+        for provider in providers
+    }
+    pending = set(futures)
+    attempts = {}
+    errors = {}
+    empty = None
+    winner = None
+    try:
+        while pending and winner is None:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in sorted(done, key=lambda f: providers.index(futures[f])):
+                provider = futures[future]
+                try:
+                    result = future.result()
+                except WebSearchError as exc:
+                    errors[provider] = exc
+                    attempts[provider] = exc.result["provider_attempts"][-1]
+                except (SearchProviderBlockedError, SearchProviderProtocolError, TimeoutError) as exc:
+                    errors[provider] = exc
+                    attempts[provider] = _provider_attempt(provider, exc)
+                else:
+                    attempts[provider] = {"provider": provider, "status": result["status"]}
+                    if result["status"] == "results" and result["results"]:
+                        if winner is None:
+                            winner = result
+                    elif result["status"] == "no_results":
+                        empty = result
+                    else:
+                        raise SearchProviderProtocolError(f"{provider} returned an invalid result contract")
+        selected = winner if winner is not None else empty
+        if selected is not None:
+            for future in pending:
+                provider = futures[future]
+                attempts[provider] = {
+                    "provider": provider,
+                    "status": "cancelled" if future.cancel() else "not_waited",
+                }
+            selected["provider_attempts"] = [attempts[p] for p in providers]
+            selected["chromium_error"] = "; ".join(
+                f"{p}: {type(errors[p]).__name__}: {errors[p]}"
+                for p in WEB_SEARCH_BROWSER_PROVIDERS if p in errors
+            ) or None
+            return selected
+        original = errors["ddgs"]
+        cause = original.__cause__ if isinstance(original, WebSearchError) else original
+        if cause is None:
+            cause = original
+        raise WebSearchError(
+            query=query, page=original.page if isinstance(original, WebSearchError) else None,
+            completed_pages=original.completed_pages if isinstance(original, WebSearchError) else 0,
+            original=cause, region=region,
+            chromium_error="; ".join(f"{p}: {type(errors[p]).__name__}: {errors[p]}" for p in WEB_SEARCH_BROWSER_PROVIDERS),
+            provider_attempts=[attempts[p] for p in providers],
+        ) from cause
+    finally:
+        stop.set()
+        for future in pending:
+            if not future.cancel():
+                future.add_done_callback(_report_superseded_search)
+
+
+def _report_superseded_search(future) -> None:
+    if future.cancelled():
+        return
+    try:
+        future.result()
+    except _SearchSuperseded:
+        pass
+    except Exception:
+        _LOG.exception("Parallel search provider failed after another result was returned")
+
+
+def _ddgs_search(clean_query: str, max_results: int, region: str, stop: threading.Event | None = None) -> dict[str, object]:
+    browser_error = None
+    attempts = []
     results_per_page = max(1, math.ceil(max_results / WEB_SEARCH_PAGE_COUNT))
     merged: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -360,6 +460,8 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS, provid
     try:
         with DDGS(timeout=60) as ddgs:
             for page in range(1, WEB_SEARCH_PAGE_COUNT + 1):
+                if stop is not None and stop.is_set():
+                    raise _SearchSuperseded()
                 try:
                     raw_results = list(ddgs.text(
                         clean_query,
@@ -369,6 +471,8 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS, provid
                         safesearch="moderate",
                     ))
                 except Exception as initial_exc:
+                    if stop is not None and stop.is_set():
+                        raise _SearchSuperseded() from initial_exc
                     if not _is_search_timeout(initial_exc):
                         raise
                     _LOG.warning(
@@ -424,6 +528,8 @@ def web_search(query: str, max_results: int = WEB_SEARCH_DEFAULT_RESULTS, provid
                     "MAI web_search page completed provider=ddgs page=%d total_pages=%d unique_results=%d",
                     page, WEB_SEARCH_PAGE_COUNT, len(merged),
                 )
+    except _SearchSuperseded:
+        raise
     except Exception as exc:
         _LOG.exception(
             "MAI web_search failed provider=ddgs page=%s completed_pages=%d query=%r",
@@ -593,7 +699,7 @@ def register_web_tools(registry: ToolRegistry, *, timeout_seconds: float | None 
         description=(
             "Search the current public web. Use this for information that may have changed, recent news, "
             "external facts not present in memory or local files, or when the user explicitly asks to search "
-            "the web. Auto searches Bing, then Naver, then DDGS only after provider failures; "
+            "the web. Auto searches Bing, Naver and DDGS concurrently and returns the first usable results; provider_attempts reports failures and unfinished attempts; "
             "use provider=naver or provider=bing to choose a specific source and search again for independent coverage. "
             "DDGS queries up to three provider result pages; returns one compact list "
             "of ranked titles, URLs, and short snippets. If a later page has no results, earlier results remain "
@@ -620,3 +726,4 @@ def register_web_tools(registry: ToolRegistry, *, timeout_seconds: float | None 
         timeout_seconds=timeout_seconds,
         category="web",
     )
+
