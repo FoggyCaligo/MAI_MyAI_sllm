@@ -50,3 +50,15 @@ def test_markdown_timestamp_filter_is_executable_not_comment_text():
     assert "\\n    const lines" not in source
     assert "\n    const displaySource=" in source
     assert "\n    const lines=displaySource" in source
+
+
+def test_answer_scroll_behavior():
+    import shutil
+    import subprocess
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for executing answer scroll behavior")
+    subprocess.run([node, str(ROOT / "tests/test_chat_answer_scroll.cjs")],
+                   cwd=ROOT, check=True, timeout=30)

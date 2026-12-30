@@ -34,7 +34,7 @@ const response = data => new Response(JSON.stringify(data), {status: 200});
   const sandbox={window,document,state,localStorage,sessionStorage:localStorage,Response,AbortController,
     authHeaders:()=>({Authorization:'Bearer test-token'}),
     setTimeout,clearTimeout,setInterval(fn){sandbox.interval=fn;},
-    addMessage(role,content){rendered.push([role,content]);},console};
+    addMessage(role,content){rendered.push([role,content]);},captureChatScroll:()=>({count:rendered.length}),restoreHistoryScroll(){},console};
   vm.runInNewContext(source,sandbox);
   assert.deepEqual(requests.map(r=>r.url), ['/session/default','/chat/jobs/active'], '기록 및 작업 조회가 병렬로 시작되어야 한다');
   document.visibilityState='hidden';handlers.visibilitychange();
@@ -54,3 +54,4 @@ const response = data => new Response(JSON.stringify(data), {status: 200});
   assert.deepEqual(rendered,[['user','휴대폰 대화']]);
   console.log('모바일 채팅 복구 회귀 테스트 통과');
 })().catch(error=>{console.error(error);process.exitCode=1;});
+
