@@ -70,3 +70,6 @@ REMOTE_HOSTING_PROVIDER: tailscale
 
 # DeepSeek 모델 추론은 승인된 미국 호스팅 업체로 제한한다.
 OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST: '{"deepseek":["deepinfra"]}'
+
+# Lite 모드 기본 클라우드 모델
+MAI_LITE_MODEL: "openrouter:openai/gpt-6-luna"
