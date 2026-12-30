@@ -21,7 +21,7 @@ from ..agent.tool_results import ToolResultStore, register_tool_result_tools
 from ..agent.verification import FinalGroundingVerifier
 from ..llm.models import ModelConfig, model_generation_limit
 from ..llm.llamacpp import LlamaCppAdapter
-from ..llm.cloud_api import CloudAPIAdapter, configured_models
+from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models
 from ..llm.llamacpp_router import SingleResidentRouter
 from ..memory.admission import (
     should_skip_recall_without_new_facts,
@@ -245,7 +245,7 @@ class MAIRuntime:
             self._fact_extractors[clean_model] = extractor
         return extractor
 
-    async def list_models(self) -> tuple[str, ...]:
+    async def list_models(self, *, refresh_cloud: bool = True) -> tuple[str, ...]:
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.get(self.llamacpp_host.rstrip("/") + "/v1/models")
             response.raise_for_status()
@@ -257,7 +257,8 @@ class MAIRuntime:
             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
                 raise RuntimeError("llama.cpp model entry is missing id")
             names.append(entry["id"])
-        return tuple(names) + configured_models()
+        cloud = await refresh_configured_models() if refresh_cloud else configured_models()
+        return tuple(names) + cloud
 
     def model_labels(self) -> dict[str, str]:
         """UI labels for exact configured GGUF identities, not inferred aliases."""
@@ -287,13 +288,18 @@ class MAIRuntime:
         and background memory inference; the router lock protects each
         individual model transaction.
         """
+        if model.startswith("openrouter:"):
+            await refresh_configured_models()
         if model in configured_models():
             self._selected_model_store.write(model)
             self.selected_model = model
             return model
+        provider, separator, _ = model.partition(":")
+        if separator and provider in PROVIDER_ENDPOINTS:
+            raise ValueError(f"Cloud model not allowlisted in .env: {model}")
         if self.llm_backend != "llamacpp" or self._llamacpp_router is None:
             raise RuntimeError("Explicit model preload requires llama.cpp router mode")
-        if model not in await self.list_models():
+        if model not in await self.list_models(refresh_cloud=False):
             raise ValueError(f"Requested GGUF model is not registered: {model}")
         # A previous turn's memory extractor must not evict the freshly selected
         # model immediately after this endpoint acknowledges successful loading.
@@ -378,7 +384,14 @@ class MAIRuntime:
         selected_model = (
             self.model if principal.role is AccessRole.TRIAL else self.selected_model
         ) if model is None else model.strip()
-        if selected_model not in await self.list_models():
+        provider, separator, _ = selected_model.partition(":")
+        if separator and provider in PROVIDER_ENDPOINTS:
+            if selected_model.startswith("openrouter:"):
+                await refresh_configured_models()
+            registered = configured_models()
+        else:
+            registered = await self.list_models(refresh_cloud=False)
+        if selected_model not in registered:
             raise ValueError(f"Requested model is not registered: {selected_model}")
         model_prompt, inline_images = await prepare_main_image_input(
             prompt=prompt, attachments=attachments, principal=principal,

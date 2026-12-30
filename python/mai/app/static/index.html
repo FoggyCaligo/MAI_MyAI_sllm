@@ -201,6 +201,7 @@
   <div id="messages"><div id="empty-state"><div class="big">MAI</div><div>Start a conversation</div></div></div>
   <div id="input-area">
     <form id="chat-form">
+      <div id="chat-sync-status" role="status" aria-live="polite" hidden style="color:var(--text-dim);font-size:12px"></div>
       <div id="upload-status" role="status" aria-live="polite"></div>
       <div id="clipboard-previews" aria-label="Attachment previews"></div>
       <div id="input-row">
@@ -634,7 +635,7 @@
       $model.disabled=false;
     }
   });
-  function showApp(){ $remoteBtn.hidden=state.role!=='owner'; $loginScreen.style.display='none'; $app.style.display='flex'; Promise.all([loadHealth(),loadModels()]).catch(err=>{$uploadStatus.classList.add('failed');$uploadStatus.textContent='Connection failed: '+err.message;}); syncSendButton(); recoverRemoteSession().catch(err=>{$remoteError.textContent=err.message;}); $input.focus(); }
+  function showApp(){ $remoteBtn.hidden=state.role!=='owner'; $loginScreen.style.display='none'; $app.style.display='flex'; Promise.all([loadHealth(),loadModels()]).catch(err=>{$uploadStatus.classList.add('failed');$uploadStatus.textContent='Connection failed: '+err.message;}); syncSendButton(); document.dispatchEvent(new Event('mai:session-ready')); recoverRemoteSession().catch(err=>{$remoteError.textContent=err.message;}); $input.focus(); }
   function showLogin(message=''){remoteReset();$remoteBtn.hidden=true;$remotePanel.hidden=true;if(activeChat){activeChat.controller.abort();activeChat=null;}syncSendButton();state.token=null;state.userId=null;state.role=null;sessionStorage.removeItem('MAI:auth-token');$app.style.display='none';$loginScreen.style.display='grid';$loginError.textContent=message;$loginId.focus();}
   async function restoreSession(){if(!state.token){showLogin();return;}try{const res=await fetch('/me',{headers:authHeaders()});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Session expired');state.userId=data.user_id;state.role=data.role;showApp();}catch(err){showLogin(err.message);}}
 

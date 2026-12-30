@@ -5,9 +5,11 @@ No provider fallback. Tool calls are normalized to the existing MAI contract.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
+import time
 from typing import Any
 
 import httpx
@@ -23,18 +25,69 @@ PROVIDER_ENDPOINTS = {
 }
 
 
+# OpenRouter 목록은 서버 메모리에만 보관한다. 인증키가 변경되면 이전 목록은 사용하지 않는다.
+_OPENROUTER_CATALOG_TTL = 300.0
+_OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
+_openrouter_catalog_key: str | None = None
+_openrouter_catalog_ids: tuple[str, ...] = ()
+_openrouter_catalog_expires = 0.0
+_openrouter_catalog_lock = asyncio.Lock()
+
+
+def _configured_ids(provider: str) -> tuple[str, ...]:
+    value = os.environ.get(f"MAI_{provider.upper()}_MODELS", "")
+    return tuple(model.strip() for model in value.split(",") if model.strip())
+
+
+async def refresh_configured_models() -> tuple[str, ...]:
+    """명시적으로 *를 허용한 OpenRouter 계정의 현재 채팅 모델 목록을 갱신한다."""
+    global _openrouter_catalog_key, _openrouter_catalog_ids, _openrouter_catalog_expires
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not key or "*" not in _configured_ids("openrouter"):
+        return configured_models()
+    async with _openrouter_catalog_lock:
+        if _openrouter_catalog_key == key and time.monotonic() < _openrouter_catalog_expires:
+            return configured_models()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(
+                    _OPENROUTER_CATALOG_URL,
+                    params={"output_modalities": "text", "endpoints": "/api/v1/chat/completions"},
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise ModelRequestError(f"OpenRouter model catalog HTTP {exc.response.status_code}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ModelRequestError(f"OpenRouter model catalog request failed: {type(exc).__name__}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ModelProtocolError("OpenRouter model catalog is missing data")
+        ids: list[str] = []
+        for entry in payload["data"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+                raise ModelProtocolError("OpenRouter model catalog entry is missing id")
+            ids.append(entry["id"])
+        _openrouter_catalog_key = key
+        _openrouter_catalog_ids = tuple(dict.fromkeys(ids))
+        _openrouter_catalog_expires = time.monotonic() + _OPENROUTER_CATALOG_TTL
+    return configured_models()
+
+
 def configured_models() -> tuple[str, ...]:
-    """Explicit allowlist; an API key alone never enables paid API requests."""
+    """명시적 허용 목록 또는 OpenRouter에서 실제 조회한 모델 ID를 반환한다."""
     models: list[str] = []
     for provider, (_, key_name) in PROVIDER_ENDPOINTS.items():
-        if not os.environ.get(key_name):
+        key = os.environ.get(key_name, "").strip()
+        if not key:
             continue
-        value = os.environ.get(f"MAI_{provider.upper()}_MODELS", "")
-        for model in value.split(","):
-            if model.strip():
-                models.append(f"{provider}:{model.strip()}")
-    return tuple(models)
-
+        for model in _configured_ids(provider):
+            if provider == "openrouter" and model == "*":
+                if _openrouter_catalog_key == key:
+                    models.extend(f"{provider}:{name}" for name in _openrouter_catalog_ids)
+            else:
+                models.append(f"{provider}:{model}")
+    return tuple(dict.fromkeys(models))
 
 class CloudAPIAdapter:
     def __init__(self, provider: str, config: ModelConfig) -> None:
