@@ -50,11 +50,13 @@
     #remote-error { color:var(--danger); font-size:12px; white-space:pre-wrap; }
     #remote-status { color:var(--text); font-size:12px; }
 
-    #messages { flex:1; min-height:0; overflow-y:auto; padding:22px 18px; display:flex; flex-direction:column; gap:16px; scroll-behavior:auto; }
+    #messages { flex:1; min-height:0; overflow-y:auto; padding:22px 18px; display:flex; flex-direction:column; gap:16px; scroll-behavior:auto; overflow-anchor:none; }
     #messages::-webkit-scrollbar { width:5px; } #messages::-webkit-scrollbar-thumb { background:var(--border); border-radius:6px; }
     #empty-state { margin:auto; color:var(--text-dim); text-align:center; user-select:none; }
     #empty-state .big { color:var(--accent); font-size:34px; font-weight:700; margin-bottom:8px; }
-    .msg-row { display:flex; gap:10px; align-items:flex-start; width:100%; }
+    .msg-row { display:flex; gap:10px; align-items:flex-start; width:100%; flex-shrink:0; }
+    /* A short final answer still needs room to align its beginning at the viewport top. */
+    #messages > .msg-row.mai:last-child:not(:has(.loader)) { min-height:100%; }
     .msg-row.user { flex-direction:row-reverse; }
     .avatar { width:32px; height:32px; border-radius:50%; display:grid; place-items:center; flex-shrink:0; font-size:12px; font-weight:700; }
     .avatar.mai { background:var(--accent-dim); color:#c9c1ff; } .avatar.user { background:var(--user-bg); color:var(--text-dim); }
@@ -377,17 +379,18 @@
   function isNearBottom(){return $messages.scrollHeight-$messages.scrollTop-$messages.clientHeight<=64;}
   $messages.addEventListener('scroll',()=>{stickToBottom=isNearBottom();},{passive:true});
   let chatScrollFrame=null;
+  let answerStartLocked=false;
   function cancelChatScroll(){
     if(chatScrollFrame!==null)cancelAnimationFrame(chatScrollFrame);
     chatScrollFrame=null;
   }
   function scrollToBottom(behavior='smooth',force=false){
-    if(!force&&!stickToBottom)return;
-    if(force)stickToBottom=true;
+    if(!force&&(answerStartLocked||!stickToBottom))return;
+    if(force){answerStartLocked=false;stickToBottom=true;}
     cancelChatScroll();
     chatScrollFrame=requestAnimationFrame(()=>{
       chatScrollFrame=null;
-      if(force||stickToBottom)$messages.scrollTo({top:$messages.scrollHeight,behavior});
+      if(!answerStartLocked&&(force||stickToBottom))$messages.scrollTo({top:$messages.scrollHeight,behavior});
     });
   }
   function messageViewportTop(){
@@ -402,26 +405,35 @@
   }
   function scrollToAnswerStart(rendered){
     const padding=parseFloat(getComputedStyle($messages).paddingTop)||0;
-    scrollToMessageOffset(rendered?.bubble,padding);
+    if(!rendered?.bubble?.isConnected)return;
+    answerStartLocked=true;
+    scrollToMessageOffset(rendered.bubble,padding);
   }
   function captureChatScroll(){
     const rows=Array.from($messages.querySelectorAll('.msg-row'));
     const viewportTop=messageViewportTop();
+    const latest=rows.at(-1);
+    const padding=parseFloat(getComputedStyle($messages).paddingTop)||0;
+    const latestBubble=latest?.querySelector('.bubble')||latest;
+    const answerAligned=answerStartLocked&&latestBubble&&Math.abs(latestBubble.getBoundingClientRect().top-viewportTop-padding)<=2;
     const index=rows.findIndex(row=>row.getBoundingClientRect().bottom>viewportTop);
     return {
       count:rows.length,
       pending:Boolean(rows.at(-1)?.querySelector('.loader')),
+      answerAligned,
       index,
       offset:index<0?0:rows[index].getBoundingClientRect().top-viewportTop,
     };
   }
   function restoreHistoryScroll(previous,rendered){
     const latest=rendered.at(-1);
-    if(!latest){cancelChatScroll();return;}
+    if(!latest){answerStartLocked=false;cancelChatScroll();return;}
     const newMessage=rendered.length>previous.count||previous.pending;
     if(newMessage){
       if(latest.role==='mai')scrollToAnswerStart(latest);
       else scrollToBottom('auto',true);
+    }else if(previous.answerAligned&&latest.role==='mai'){
+      scrollToAnswerStart(latest);
     }else if(previous.index>=0&&previous.index<rendered.length){
       scrollToMessageOffset(rendered[previous.index].row,previous.offset);
     }
@@ -563,7 +575,7 @@
     } else bubble.innerHTML=renderMarkdown(text);
     wrap.appendChild(bubble);row.append(avatar,wrap);$messages.appendChild(row);
     setMessageTime({wrap},createdAt);
-    if(autoScroll)scrollToBottom('smooth',role==='user');return{row,wrap,bubble};
+    if(autoScroll)scrollToBottom('instant',role==='user');return{row,wrap,bubble};
   }
   function renderUnverifiedAnswer(bubble, payload) {
     bubble.classList.add('error');
@@ -595,7 +607,7 @@
       bubble.appendChild(report);
     }
   }
-  function addThinking(){const pending=addMessage('mai','');pending.bubble.innerHTML='<div class="loader" aria-label="Thinking"><span></span><span></span><span></span></div>';scrollToBottom();return pending;}
+  function addThinking(){answerStartLocked=false;const pending=addMessage('mai','',[],null,false);pending.bubble.innerHTML='<div class="loader" aria-label="Thinking"><span></span><span></span><span></span></div>';scrollToBottom();return pending;}
   function markInterrupted(pending){if(!pending||pending.finalized)return;pending.bubble.classList.remove('error');pending.bubble.innerHTML='<div class="interrupted">Interrupted · switched to new message</div>';}
   function renderToolLog(wrap,tools,rounds,model){const diag=document.createElement('div');diag.className='diagnostics';diag.dataset.modelId=String(model||'unknown');diag.dataset.modelRounds=String(rounds);diag.textContent=`${modelDisplayName(model)} · rounds: ${rounds}`;wrap.appendChild(diag);if(!tools.length)return;const details=document.createElement('details');details.className='tool-log';const summary=document.createElement('summary');summary.textContent=`tool log · ${tools.length} call${tools.length===1?'':'s'}`;details.appendChild(summary);const entries=document.createElement('div');entries.className='tool-log-entries';tools.forEach(tool=>{const entry=document.createElement('details');entry.className='tool-entry';entry.name='mai-tool-log-exclusive';const head=document.createElement('summary');head.className='tool-head';const name=document.createElement('span');name.textContent=tool.name;const status=document.createElement('span');status.textContent=tool.ok?'ok':(tool.error_type||'failed');if(!tool.ok)status.className='tool-failed';head.append(name,status);const args=document.createElement('div');args.className='tool-args';args.textContent=JSON.stringify(tool.arguments,null,2);entry.append(head,args);if(tool.result){const result=document.createElement('div');result.className='tool-result';result.textContent=tool.result;entry.appendChild(result);}entries.appendChild(entry);});details.appendChild(entries);wrap.appendChild(details);}
 
@@ -687,12 +699,68 @@
       $model.disabled=false;
     }
   });
-  function showApp(){ $remoteBtn.hidden=state.role!=='owner'; $loginScreen.style.display='none'; $app.style.display='flex'; Promise.all([loadHealth(),loadModels()]).catch(err=>{$uploadStatus.classList.add('failed');$uploadStatus.textContent='Connection failed: '+err.message;}); syncSendButton(); document.dispatchEvent(new Event('mai:session-ready')); recoverRemoteSession().catch(err=>{$remoteError.textContent=err.message;}); $input.focus(); }
+  function isMaiAuthInvalid(response){return response.status===401&&response.headers.get('X-MAI-Auth-Invalid')==='1';}
+  function showApp(){ $remoteBtn.hidden=state.role!=='owner'; $loginScreen.style.display='none'; $app.style.display='flex'; Promise.all([loadHealth(),loadModels()]).catch(err=>{$uploadStatus.classList.add('failed');$uploadStatus.textContent='Connection failed: '+err.message;}); syncSendButton(); document.dispatchEvent(new Event('mai:session-ready')); recoverRemoteSession().catch(err=>{$remoteError.textContent=err.message;}); $input.focus({preventScroll:true}); }
   function showLogin(message=''){document.dispatchEvent(new Event('mai:session-ended'));remoteReset();$remoteBtn.hidden=true;$remotePanel.hidden=true;if(activeChat){activeChat.controller.abort();activeChat=null;}syncSendButton();state.token=null;state.userId=null;state.role=null;sessionStorage.removeItem('MAI:auth-token');$app.style.display='none';$loginScreen.style.display='grid';$loginError.textContent=message;$loginId.focus();}
-  async function restoreSession(){if(!state.token){showLogin();return;}try{const res=await fetch('/me',{headers:authHeaders()});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Session expired');state.userId=data.user_id;state.role=data.role;showApp();}catch(err){showLogin(err.message);}}
+  let restoringSession=false, restoreRetryTimer=null, restoreEpoch=0, manualLogin=false;
+  function cancelRestoreRetry(){if(restoreRetryTimer!==null)clearTimeout(restoreRetryTimer);restoreRetryTimer=null;}
+  function scheduleRestoreRetry(){
+    cancelRestoreRetry();
+    if(state.token&&!state.userId&&!manualLogin&&document.visibilityState!=='hidden'){
+      restoreRetryTimer=setTimeout(()=>{restoreRetryTimer=null;void restoreSession();},3000);
+    }
+  }
+  async function restoreSession(){
+    if(restoringSession||manualLogin||state.userId)return;
+    if(!state.token){showLogin();return;}
+    if(document.visibilityState==='hidden')return;
+    cancelRestoreRetry();
+    const token=state.token, epoch=restoreEpoch;
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),10000);
+    restoringSession=true;
+    $loginError.textContent='Restoring saved session…';
+    try{
+      const res=await fetch('/me',{headers:authHeaders(),cache:'no-store',signal:controller.signal});
+      if(token!==state.token||epoch!==restoreEpoch)return;
+      if(isMaiAuthInvalid(res)){showLogin('Session expired or signed in elsewhere. Please sign in again.');return;}
+      if(!res.ok)throw new Error('Session check HTTP '+res.status);
+      const data=await res.json();
+      if(token!==state.token||epoch!==restoreEpoch)return;
+      if(typeof data.user_id!=='string'||!['owner','trial'].includes(data.role))throw new Error('Invalid session response');
+      state.userId=data.user_id;state.role=data.role;showApp();
+    }catch(err){
+      if(token!==state.token||epoch!==restoreEpoch)return;
+      $loginError.textContent='Connection interrupted. Retrying saved session…';
+      console.warn('Session restore failed:',err);
+      scheduleRestoreRetry();
+    }finally{
+      clearTimeout(timeout);restoringSession=false;
+      if(epoch!==restoreEpoch&&state.token&&!state.userId)scheduleRestoreRetry();
+    }
+  }
+  function retrySessionOnReturn(){if(state.token&&!state.userId&&!manualLogin)void restoreSession();}
+  window.addEventListener('online',retrySessionOnReturn);
+  window.addEventListener('pageshow',retrySessionOnReturn);
+  window.addEventListener('focus',retrySessionOnReturn);
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='hidden')cancelRestoreRetry();
+    else retrySessionOnReturn();
+  });
 
-  $loginForm.addEventListener('submit',async event=>{event.preventDefault();$loginBtn.disabled=true;$loginError.textContent='';try{let preauth=sessionStorage.getItem('MAI:preauth-session');if(!preauth){const bootstrap=await fetch('/login/session');if(!bootstrap.ok)throw new Error('Sign-in session failed');const bootstrapData=await bootstrap.json();preauth=bootstrapData.session_token;if(!preauth)throw new Error('Sign-in session token missing');sessionStorage.setItem('MAI:preauth-session',preauth);}const res=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json','X-MAI-Preauth-Session':preauth},body:JSON.stringify({user_id:$loginId.value,user_pw:$loginPassword.value})});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Access denied');$loginPassword.value='';state.token=data.token;state.userId=data.user_id;state.role=data.role;sessionStorage.setItem('MAI:auth-token',state.token);showApp();}catch(err){$loginError.textContent=err.message;}finally{$loginBtn.disabled=false;}});
-  $logout.addEventListener('click',async()=>{try{await fetch('/logout',{method:'POST',headers:authHeaders()});}finally{showLogin();}});
+  $loginForm.addEventListener('submit',async event=>{event.preventDefault();manualLogin=true;restoreEpoch+=1;cancelRestoreRetry();$loginBtn.disabled=true;$loginError.textContent='';try{let preauth=sessionStorage.getItem('MAI:preauth-session');if(!preauth){const bootstrap=await fetch('/login/session');if(!bootstrap.ok)throw new Error('Sign-in session failed');const bootstrapData=await bootstrap.json();preauth=bootstrapData.session_token;if(!preauth)throw new Error('Sign-in session token missing');sessionStorage.setItem('MAI:preauth-session',preauth);}const res=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json','X-MAI-Preauth-Session':preauth},body:JSON.stringify({user_id:$loginId.value,user_pw:$loginPassword.value})});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Access denied');$loginPassword.value='';state.token=data.token;state.userId=data.user_id;state.role=data.role;sessionStorage.setItem('MAI:auth-token',state.token);showApp();}catch(err){$loginError.textContent=err.message;}finally{$loginBtn.disabled=false;manualLogin=false;if(state.token&&!state.userId)scheduleRestoreRetry();}});
+  $logout.addEventListener('click',async()=>{
+    const token=state.token;
+    $logout.disabled=true;
+    try{
+      const response=await fetch('/logout',{method:'POST',headers:authHeaders()});
+      if(token!==state.token)return;
+      if(!response.ok&&!isMaiAuthInvalid(response))throw new Error('Sign-out HTTP '+response.status);
+      showLogin();
+    }catch(err){
+      if(token===state.token){$uploadStatus.classList.add('failed');$uploadStatus.textContent='Sign-out not confirmed. Retry when connected. '+err.message;}
+    }finally{$logout.disabled=false;}
+  });
   const $clipboardPreviews = document.getElementById('clipboard-previews');
   const clipboardImages = [];
   const pendingUploadedImages = [];
@@ -741,7 +809,7 @@
     }
     return references;
   }
-  $fileInput.addEventListener('change',async()=>{const file=$fileInput.files?.[0];if(!file)return;$uploadBtn.classList.add('busy');$uploadStatus.classList.remove('failed');$uploadStatus.textContent=`Uploading: ${file.name}`;try{const body=new FormData();body.append('file',file,file.name);const res=await fetch('/upload',{method:'POST',headers:authHeaders(),body});const data=await res.json();if(res.status===401){showLogin(data.detail||'Session expired');return;}if(!res.ok)throw new Error(data.detail||'Upload failed');const reference=`Uploaded file: ${data.path}`;if(file.type.startsWith('image/'))pendingUploadedImages.push(data.filename);$input.value=$input.value.trim()?`${$input.value.trim()}\n${reference}`:reference;$input.dispatchEvent(new Event('input'));$uploadStatus.textContent=`Uploaded: ${data.filename} (${data.bytes} bytes)`;$input.focus();}catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent=`Upload failed: ${err.message}`;}finally{$fileInput.value='';$uploadBtn.classList.remove('busy');}});
+  $fileInput.addEventListener('change',async()=>{const file=$fileInput.files?.[0];if(!file)return;$uploadBtn.classList.add('busy');$uploadStatus.classList.remove('failed');$uploadStatus.textContent=`Uploading: ${file.name}`;try{const body=new FormData();body.append('file',file,file.name);const res=await fetch('/upload',{method:'POST',headers:authHeaders(),body});const data=await res.json();if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok)throw new Error(data.detail||'Upload failed');const reference=`Uploaded file: ${data.path}`;if(file.type.startsWith('image/'))pendingUploadedImages.push(data.filename);$input.value=$input.value.trim()?`${$input.value.trim()}\n${reference}`:reference;$input.dispatchEvent(new Event('input'));$uploadStatus.textContent=`Uploaded: ${data.filename} (${data.bytes} bytes)`;$input.focus();}catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent=`Upload failed: ${err.message}`;}finally{$fileInput.value='';$uploadBtn.classList.remove('busy');}});
   $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.value.trim();if(uploadingClipboardImages||switchingModel)return;if(!message && clipboardImages.length === 0){
     if(activeChat){
       if(replacingChat)return;
@@ -796,7 +864,7 @@
       uploadingClipboardImages = false;
     }
   }
-  const attachments=pendingUploadedImages.splice(0);addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(res.status===401){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
+  const attachments=pendingUploadedImages.splice(0);addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
   $input.addEventListener('input',()=>{$input.style.height='auto';$input.style.height=`${Math.min($input.scrollHeight,150)}px`;syncSendButton();});
   $input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();$form.requestSubmit();}});
   syncSendButton();
