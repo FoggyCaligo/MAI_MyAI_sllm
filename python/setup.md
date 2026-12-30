@@ -5,6 +5,7 @@
 ### 필요사항
 1. Git 
 2. 인터넷 연결
+3. Ubuntu 24.04: `python3`, `curl`, `tar`, `sha256sum`, `flock`, `zstd`, `git` (호스트 필수 도구)
 
 ### 대상
 1. Windows : Git Bash·PowerShell
@@ -13,12 +14,23 @@
 ### 방법
 0. Git, Git Bash 검색하여 설치
 
-#### 1. 아래 실행 명령어 묶음 복사 후, 터미널을 열어 붙여넣은 후 엔터를 누른다. 
+#### 1. 저장소를 복제하고 설치 모드를 선택한다.
 ```bash
 git clone --branch dev https://github.com/FoggyCaligo/MAI_MyAI_sllm.git
 cd MAI_MyAI_sllm/python
-./mai.sh setup
 ```
+
+**일반 모드**(로컬 GGUF 및 선택적 클라우드): `./mai.sh setup`
+
+**Lite 모드**(OpenRouter 등 클라우드 전용): `./mai.sh setup --lite`
+
+| 환경 | 일반 설치 | Lite 설치 |
+|---|---|---|
+| Git Bash / Ubuntu Bash | `./mai.sh setup` | `./mai.sh setup --lite` |
+| PowerShell | `.\mai.ps1 setup` | `.\mai.ps1 setup -Lite` |
+| CMD | `mai.cmd setup` | `mai.cmd setup -Lite` |
+
+저사양 PC에서 클라우드 모델만 쓰려면 처음부터 Lite 설치를 선택한다. 일반 설치를 먼저 할 필요가 없다. Lite는 2절의 클라우드 API 설정 후 3절(GGUF)을 건너뛰고 4절의 Lite 실행 명령을 사용한다.
 #### 2. 각 명령어 별 설명
 **git clone --branch dev https://github.com/FoggyCaligo/MAI_MyAI_sllm.git**
 MAI 프로젝트의 깃허브 레포를 클론(다운로드)한다.
@@ -29,8 +41,8 @@ MAI에 필요한 기타 구성요소들을 자동으로 다운로드하도록 �
 `setup`은 시스템 RAM 용량과 관계없이 기본 Ornith 1.5 9B Q4_K_M 및 mmproj를 `portable/portable-models/gguf/ornith_1.5_9b_Q4/`에 자동 설치한다. 두 파일의 SHA-256을 검증하고 정상 파일은 재사용하며 손상된 파일을 덮어쓰지 않는다. Gemma 4는 별도 선택 가능한 모델로 유지하며 필요한 경우 `portable/install_default_model.py --gemma`로 설치할 수 있다.
 
 #### 3. 설치 스크립트가 하는 것
-- Python 3.11, uv, llama.cpp 다운로드 (공식 릴리스 URL·배포자 SHA-256에 근거)
-- 기본 Ornith 1.5 9B Q4_K_M 및 mmproj 다운로드 (RAM 용량 무관, 공식 Hugging Face SHA-256 검증); Gemma 4는 선택적 다운로드
+- 두 모드: Python 3.11, uv 다운로드 (공식 릴리스 URL·배포자 SHA-256에 근거)
+- 일반 모드만: llama.cpp, 기본 Ornith 1.5 9B Q4_K_M 및 mmproj 다운로드 (RAM 용량 무관, 공식 Hugging Face SHA-256 검증); Gemma 4는 선택적 다운로드
 - 프로젝트 루트에 있는 `pyproject.toml`의 기본·개발 의존성, Playwright Chromium 다운로드
   - 장기기억용 `Sentence_Breaker`는 **MAI의 직접 의존성**이다. `pyproject.toml`에서 `sentence-breaker @ git+https://github.com/FoggyCaligo/Sentence_Breaker.git@main`을 설치한다. 외부 `MCP_memorizer`의 설치 여부와 관계없다.
   - 설치 직후 `sentence_breaker.LanguageGraph`와 `mai.memory.segmenter.SentenceBreakerSegmenter` import를 검증한다. 실패하면 setup이 오류를 내며, Native 기억 추출/저장에 필요한 문장 분해기가 준비되지 않은 상태로 간주한다.
@@ -140,10 +152,10 @@ move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/port
 PowerShell: `.\mai.ps1 setup -Lite`, `.\mai.ps1 check -Lite`, `.\mai.ps1 start -Lite`.
 Lite 설치는 llama.cpp와 기본 GGUF 다운로드, Linux GPU 필수 점검을 생략한다.
 Python/uv/의존성/Chromium은 준비한다. `start.sh --lite`는 로컬 모델 검사와
-서버 시작을 건너뛴다. OpenRouter API 키와 `MAI_OPENROUTER_MODELS`를 .env에 지정한다.
-여러 모델을 허용했다면 유효한 클라우드 기본값 또는 이전 클라우드 선택이 없을 때
-`settings.yaml`의 `MAI_LITE_MODEL: "openrouter:provider/model"`을 실제 모델 ID로 설정한다.
-저사양 PC는 `VOICE_STT_PROVIDER: web_speech`를 권장하나 브라우저 지원을 확인한다.
+서버 시작을 건너뛴다. OpenRouter를 사용한다면 API 키와 `MAI_OPENROUTER_MODELS`를 .env에 지정한다 (`*`는 채팅용 전체 모델 카탈로그). `check --lite`는 Python과 설정 파일 존재만 확인하며 실제 API 인증·모델 목록·추론은 시작 후 검증한다. CMD에서도 `mai.cmd setup -Lite`, `mai.cmd check -Lite`, `mai.cmd start -Lite`를 사용할 수 있다.
+여러 모델을 허용했다면 유효한 클라우드 `MAIN_MODEL` 또는 이전 클라우드 선택이 없을 때
+`settings.yaml`의 `MAI_LITE_MODEL: "openrouter:provider/model"`을 허용 목록에 있는 실제 모델 ID로 설정한다. 명시하지 않고 기본 모델을 결정할 수 없으면 시작이 실패한다.
+저사양 PC는 `VOICE_STT_PROVIDER: web_speech`를 권장하나 브라우저 지원을 확인한다. 목소리를 등록하고 끼어들기를 사용하면 작업·TTS 중 로컬 화자 확인과 Whisper가 실행되며, 브라우저 인식 시작 실패 시에도 로컬 STT로 전환할 수 있다. Lite는 LLM 실행 모드이지 로컬 음성 기능 전체를 끄는 모드가 아니다. 자세한 내용은 [음성 입력](docs/voice-stt.md)을 참고한다.
 Tailscale, 기억·도구·Verifier는 기존 방식대로 사용할 수 있다.
 종료 `./mai.sh end`, 재시작 `./mai.sh restart`(현재 모드 유지).
 일반/Lite를 전환하려면 정상 종료한 후 원하는 시작 명령을 실행한다.
@@ -180,7 +192,7 @@ Tailscale, 기억·도구·Verifier는 기존 방식대로 사용할 수 있다.
 | `SESSION_HISTORY_MESSAGES` | 최근 대화 메시지 수(배포 설정 16) |
 | `MAX_INLINE_TOOL_RESULT_CHARS` | 모델에게 보여주는 도구 결과 크기 |
 | `MAI_LITE_MODEL` | 선택적 Lite 기본 클라우드 모델 ID |
-| `VOICE_STT_PROVIDER` | local(배포값) / web_speech |
+| `VOICE_STT_PROVIDER` | `local` / `web_speech` (실제 값은 설정 우선순위에 따라 결정; 저사양 PC는 `web_speech` 권장) |
 | `VOICE_MATCH_THRESHOLD` | 로컬 화자 유사도 기준 0.50 |
 | `VOICE_SILENCE_SECONDS` | 마지막 본인 발화 뒤 무음 5초 |
 | `REMOTE_HOSTING_PROVIDER` | `tailscale` / `cloudflare` / `none` |

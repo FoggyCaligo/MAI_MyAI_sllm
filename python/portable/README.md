@@ -51,7 +51,7 @@ Python 패키지는 **`pyproject.toml`**의 기본·`dev` 의존성을 설치한
 
 `setup`은 Ornith 1.5 9B Q4_K_M GGUF와 BF16 projector를 `portable/portable-models/gguf/ornith_1.5_9b_Q4/`에 자동 다운로드한다. 공식 배포처의 SHA-256을 검증하고 기존 정상 파일은 재사용한다. 손상된 파일은 덮어쓰지 않고 명시적으로 오류를 반환하며, 기존 Q8 모델을 삭제하지 않는다. 추가 모델은 사용자가 별도로 설치한다.
 
-Lite 설치는 Python·uv 및 공통 패키지, Chromium만 준비하고 llama.cpp·GGUF 설치를 생략한다. 실제 API 키·모델 목록은 [클라우드 모델 안내](../docs/cloud-model-providers.md)를 따른다. Lite 재시작은 8000번만 확인하며 로컬 모델용 포트를 확인하지 않는다. 일반 모드는 8080/8081을 포함한다.
+Lite 설치는 Python·uv 및 공통 패키지, Chromium을 준비하고 llama.cpp·GGUF 설치를 생략한다. 일반 설치를 먼저 할 필요는 없다. `check --lite`는 Python 및 설정 파일만 확인하며 API·모델 응답은 별도로 검증한다. 실제 API 키·모델 목록은 [클라우드 모델 안내](../docs/cloud-model-providers.md)를 따른다. Lite 재시작은 8000번만 확인하며 로컬 모델용 포트를 확인하지 않는다. 일반 모드는 8080/8081을 포함한다.
 
 ## llama.cpp 업데이트
 

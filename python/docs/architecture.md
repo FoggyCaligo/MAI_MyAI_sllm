@@ -30,7 +30,7 @@ AgentRuntime / AgentLoop
 | 도구 | `mai/tools/`, `mai/agent/tool_results.py` | 로컬 작업 및 결과 원문·페이지네이션 |
 | 원격 PC | `mai/remote/` | 인증된 원격 Native 워커 호출 |
 | 실행·설치 | `start.sh`, `mai.sh`, `mai.ps1`, `portable/` | 일반/Lite 설치·실행, GGUF 카탈로그
-| 음성 | `mai/app/voice.py`, `static/voice-input.js` | 로컬 STT(계정별 복수 프로필) 또는 Web Speech, TTS | |
+| 음성 | `mai/app/voice.py`, `static/voice-input.js` | 로컬 STT(계정별 복수 프로필) 또는 Web Speech, 등록 화자 작업·TTS 중 끼어들기 | |
 
 ## 2. 한 번의 사용자 요청
 
