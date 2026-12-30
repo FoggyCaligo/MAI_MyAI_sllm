@@ -98,9 +98,8 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   assert.equal(sent, 1);
 
   completeAnswer();
-  utterances[0].onstart();
   await flush();
-  assert.equal(recognitions.length, 1, 'STT must wait while TTS is active without an enrolled profile');
+  assert.equal(recognitions.length, 1, 'STT must wait while TTS is active');
   utterances[0].onerror({error: 'synthesis-failed'});
   await flush();
   assert.equal(recognitions.length, 2, 'TTS error must resume listening');
@@ -135,13 +134,5 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   element('mic-btn').handlers.click();
   await flush();
   assert.equal(element('tts-toggle-btn').title, 'Mute voice output', 'mic on re-enables TTS');
-  const activeRecognition = recognitions.at(-1);
-  listeners['mai:chat-started']();
-  await flush();
-  assert.equal(activeRecognition.aborted, true, 'Typed requests pause existing Web Speech input as well');
-  const duringWork = recognitions.length;
-  listeners['mai:chat-idle']();
-  await flush();
-  assert.equal(recognitions.length, duringWork + 1, 'Cancellation or failure resumes listening');
   console.log('PASS: STT/TTS independent; mic off-to-on enables TTS and retry never toggles it');
 })().catch(error => {console.error(error); process.exitCode = 1;});

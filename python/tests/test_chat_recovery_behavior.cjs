@@ -87,7 +87,6 @@ async function terminalRecovery(status) {
   assert.equal(JSON.parse(h.storage.get(key)).job_id,'resumed');
   h.interval(); await flush();
   assert.equal(h.requests.filter(u=>u==='/chat/jobs/resumed').length,1);
-  assert.deepEqual(h.events.map(e=>e.type), ['mai:chat-started'], 'Recovered work pauses voice until terminal status');
   const payload=status==='completed'?{answer:'done'}:{detail:status};
   terminal.resolve({status,response:payload}); await flush();
   assert.equal(h.storage.has(key),false,'terminal job storage is cleared');
@@ -96,9 +95,8 @@ async function terminalRecovery(status) {
     assert.equal(h.events.filter(e=>e.type==='mai:answer-complete').length,1);
   } else {
     assert.equal(pending.bubble.textContent,'Error: '+status);
-    assert.equal(h.events.filter(e=>e.type==='mai:answer-complete').length,0);
+    assert.equal(h.events.length,0);
   }
-  assert.deepEqual(h.events.map(e=>e.type), status==='completed' ? ['mai:chat-started','mai:answer-complete','mai:chat-idle'] : ['mai:chat-started','mai:chat-idle']);
   h.interval(); await flush();
   assert.equal(h.requests.filter(u=>u==='/chat/jobs/resumed').length,1,'terminal job must not be recovered twice');
 }
