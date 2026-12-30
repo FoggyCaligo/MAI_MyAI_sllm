@@ -61,6 +61,7 @@ def test_selected_gguf_vision_capability_is_not_global(monkeypatch):
         ],
     })
     runtime = object.__new__(MAIRuntime)
+    runtime.llm_backend = "llamacpp"
     assert runtime.model_supports_projector_vision("vision-model")
     assert not runtime.model_supports_projector_vision("text-model")
     with pytest.raises(ValueError, match="absent from GGUF catalog"):

@@ -35,7 +35,7 @@ def test_server_entrypoint_uses_project_root_without_starting_server(tmp_path):
     code = (
         "import os, runpy, sys, uvicorn; "
         "uvicorn.run=lambda app, **kwargs: print(os.getcwd()); "
-        "runpy.run_path(sys.argv[1], run_name='__main__')"
+        "script = sys.argv[1]; sys.argv = [script]; runpy.run_path(script, run_name='__main__')"
     )
     process = subprocess.run(
         [sys.executable, "-c", code, str(ROOT / "scripts" / "run_server.py")],

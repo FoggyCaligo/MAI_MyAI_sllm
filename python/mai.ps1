@@ -4,6 +4,7 @@ param(
     [ValidateSet('start', 'restart', 'end', 'setup', 'check', 'update', 'update-python')]
     [string]$Command = 'start',
     [switch]$PreserveAndReinstallExisting,
+    [switch]$Lite,
     [ValidatePattern('^3\.11\.[0-9]+$')][string]$PythonVersion = '3.11.9'
 )
 $ErrorActionPreference = 'Stop'
@@ -31,12 +32,15 @@ function Assert-PortableReady {
     Require-File $settings 'MAI settings.yaml'
     Require-File $envFile 'MAI .env'
     Require-File $python 'Portable Python'
-    Require-File $llama 'Portable llama.cpp'
-    Require-File $launcher 'llama.cpp Portable launcher'
     $sig = Get-AuthenticodeSignature -LiteralPath $python
     if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
         throw 'Portable Python must have a valid Python Software Foundation signature; run setup to repair it'
     }
+
+    $env:PYTHONNOUSERSITE = '1'
+    if ($Lite) { return }
+    Require-File $llama 'Portable llama.cpp'
+    Require-File $launcher 'llama.cpp Portable launcher'
 
     # Validate the same GGUF model catalog as the real launcher, without writing
     # any model preset or switching the currently loaded resident model.
@@ -201,8 +205,10 @@ New-Item -ItemType Directory -Force -Path $runtimes | Out-Null
 Install-VerifiedArchive $config.uv (Join-Path $runtimes 'uv') 'uv.exe'
 Require-File $signedPythonInstaller 'Signed Python portable installer'
 & $signedPythonInstaller -Root $root -Mode setup -Version $PythonVersion -PreserveAndReinstallExisting:$PreserveAndReinstallExisting
-if ($null -eq $config.llamacpp) { throw 'Pinned manifest must provide llama.cpp' }
-Install-VerifiedArchive $config.llamacpp (Join-Path $runtimes 'llamacpp') 'llama-server.exe'
+if (-not $Lite) {
+    if ($null -eq $config.llamacpp) { throw 'Pinned manifest must provide llama.cpp' }
+    Install-VerifiedArchive $config.llamacpp (Join-Path $runtimes 'llamacpp') 'llama-server.exe'
+}
 $python = Join-Path $runtimes 'python\python.exe'
 & $python -c 'import sys; print(sys.version)'
 if ($LASTEXITCODE -ne 0) { throw 'Portable Python cannot start' }
@@ -219,20 +225,26 @@ if ($LASTEXITCODE -ne 0) { throw 'Portable Python import verification failed' }
     & $python -m playwright install chromium
     if ($LASTEXITCODE -ne 0) { throw 'Portable Chromium installation failed' }
     Initialize-MaiOwnerEnv
-    & $python (Join-Path $portable 'install_default_model.py') --root $root
-    if ($LASTEXITCODE -ne 0) { throw 'Default Ornith Q4 GGUF installation failed' }
-    Write-Host "MAI llama.cpp Portable setup complete: $root"
+    if (-not $Lite) {
+        & $python (Join-Path $portable 'install_default_model.py') --root $root
+        if ($LASTEXITCODE -ne 0) { throw 'Default Ornith Q4 GGUF installation failed' }
+    }
+    Write-Host "MAI Portable setup complete: $root"
 }
 
 switch ($Command) {
     'restart' {
         Require-File $python 'Portable Python'
-        & $python (Join-Path $portable 'restart_mai.py') --detach --update
+        $modeArgs = @()
+        if ($Lite) { $modeArgs += '--lite' }
+        & $python (Join-Path $portable 'restart_mai.py') --detach --update @modeArgs
         if ($LASTEXITCODE -ne 0) { throw "MAI restart coordinator failed with exit code $LASTEXITCODE" }
     }
     'end' {
         Require-File $python 'Portable Python'
-        & $python (Join-Path $portable 'restart_mai.py') --stop
+        $modeArgs = @()
+        if ($Lite) { $modeArgs += '--lite' }
+        & $python (Join-Path $portable 'restart_mai.py') --stop @modeArgs
         if ($LASTEXITCODE -ne 0) { throw "MAI stop failed with exit code $LASTEXITCODE" }
     }
     'update' {
@@ -247,13 +259,20 @@ switch ($Command) {
     }
     'check' {
         Assert-PortableReady
-        Write-Host 'MAI Portable checks passed (files and GGUF catalog; GPU/server startup not tested).'
+        if ($Lite) { Write-Host 'MAI Lite checks passed (Python and configuration files).' }
+        else { Write-Host 'MAI Portable checks passed (files and GGUF catalog; GPU/server startup not tested).' }
     }
     'setup' {
         Invoke-MaiSetup
     }
     'start' {
         Assert-PortableReady
-        & $launcher
+        if ($Lite) {
+            $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $runtime 'playwright-browsers'
+            & $python (Join-Path $root 'scripts/run_server.py') --lite
+            if ($LASTEXITCODE -ne 0) { throw "MAI Lite exited with code $LASTEXITCODE" }
+        } else {
+            & $launcher
+        }
     }
 }

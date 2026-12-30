@@ -14,7 +14,7 @@ _file_loaded_keys: frozenset[str] = frozenset()
 # The YAML file is deliberately a flat mapping of existing environment-setting names.
 # This keeps the pre-existing typed validation at each consumer intact.
 _ALLOWED_KEYS = frozenset((
-    "LLM_BACKEND", "LLAMACPP_HOST", "MAIN_MODEL",
+    "LLM_BACKEND", "LLAMACPP_HOST", "MAIN_MODEL", "MAI_LITE_MODEL",
     "LLAMACPP_MAIN_GGUF_PATH", "LLAMACPP_GGUF_DIRECTORY",
     "LLAMACPP_MAIN_MMPROJ_PATH", "LLAMACPP_VISION_GGUF_PATH", "LLAMACPP_VISION_MMPROJ_PATH",
     "LLAMACPP_MAIN_VISION", "LLAMACPP_REASONING_PRESERVE", "LLAMACPP_CACHE_RAM_MIB", "MAI_VERIFIER_BLOCKING_MODE",

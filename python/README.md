@@ -72,3 +72,23 @@ Windows + .NET 8 SDK에서 `powershell -ExecutionPolicy Bypass -File ./MAI_light
 Portable 런타임은 `-IncludeRuntime`, GGUF 파일은 `-IncludeModels` 옵션을 사용해야 포함된다.
 개인 데이터(.env, MAI_MEMORY, 업로드)는 절대 기본 배포에 포함하지 않는다.
 GitHub Actions의 `Windows MAI EXE Distribution` 워크플로에서도 실행기를 빌드하여 결과물을 제공한다.
+
+### Lite 모드 (클라우드 모델 전용)
+
+- Linux/Git Bash: `./start.sh --lite` 또는 `./mai.sh start --lite`
+- Windows PowerShell: `.\mai.ps1 start -Lite`
+- 최초 설치: `./mai.sh setup --lite` 또는 `.\mai.ps1 setup -Lite`
+- 종료: `./mai.sh end`, 재시작: `./mai.sh restart` (실행 중인 모드를 유지)
+- 기존 일반 모드에서 전환하려면 먼저 정상 종료한 후 Lite 모드로 실행한다.
+
+Lite 모드는 GGUF 목록/파일 검사, llama.cpp 실행 및 로컬 모델 HTTP 조회를 하지 않는다.
+재시작 관리자는 Lite 모드에서 API 포트 8000만 확인한다. 모델 API 설정,
+로그인, 메모리 DB, Tailscale, 음성인식 설정은 기존대로 사용한다.
+저사양 PC에서는 `VOICE_STT_PROVIDER: web_speech`를 권장한다.
+
+`.env`에 OpenRouter API 키와 허용 모델 목록을 설정하고, 여러 클라우드 모델을
+허용한 경우 `settings.yaml`에 `MAI_LITE_MODEL: "openrouter:provider/model"`처럼
+실제 사용 가능한 모델 ID를 지정한다. 기존 클라우드 기본 모델 또는 마지막으로
+선택한 클라우드 모델을 사용할 수 있으며, 허용 모델이 하나뿐이면 해당 모델을 사용한다.
+유효한 기본 모델을 결정할 수 없는 경우 오류로 시작을 중단한다.
+기존 로컬 모델 선택 기록은 Lite 모드 시작만으로 변경하지 않는다.

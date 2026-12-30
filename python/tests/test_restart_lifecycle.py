@@ -258,3 +258,42 @@ def test_detach_passes_clean_environment(monkeypatch, tmp_path):
     env = {"EXPLICIT_OVERRIDE": "present"}
     assert module.detach(update=False, environ=env)["status"] == "accepted"
     assert seen["env"] == env
+
+
+def test_lite_launcher_checks_only_api_port(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    ports = []
+    monkeypatch.setattr(module, "listening", lambda port: ports.append(port) or port == 8000)
+    process = type("Process", (), {"pid": 123, "poll": lambda self: None})()
+    module.wait_for_launcher(process, 1, lite=True)
+    assert ports == [8000]
+
+
+def test_lite_stop_ignores_unrelated_local_model_ports(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    module.DATA.mkdir(exist_ok=True)
+    module.IDENTITY.write_text(json.dumps({"schema":1,"root":str(module.ROOT.resolve()),
+        "pid":123,"identity":"matching","lite":True}),encoding="utf-8")
+    monkeypatch.setattr(module,"process_identity",lambda pid:"matching")
+    ports = []
+    monkeypatch.setattr(module,"listening",lambda port: ports.append(port) or port in (8080,8081))
+    monkeypatch.setattr(os,"kill",lambda *args:pytest.fail("Must not kill processes"))
+    module.stop_registered_server()
+    assert not module.IDENTITY.exists()
+    assert set(ports) == {8000}
+
+
+def test_restart_preserves_registered_lite_mode(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    module.DATA.mkdir(exist_ok=True)
+    module.IDENTITY.write_text(json.dumps({"schema":1,"root":str(module.ROOT.resolve()),
+        "pid":123,"identity":"matching","lite":True}),encoding="utf-8")
+    monkeypatch.setattr(subprocess,"check_output",lambda *a,**k:"dev")
+    stopped, ready, launched = [], [], []
+    monkeypatch.setattr(module,"stop_registered_server",lambda **kw:stopped.append(kw))
+    monkeypatch.setattr(module,"wait_for_launcher",lambda process,seconds,**kw:ready.append(kw))
+    monkeypatch.setattr(subprocess,"Popen",lambda command,**kw:launched.append(command) or type("P",(),{"pid":456})())
+    module.coordinate(update=False)
+    assert stopped == [{"lite_if_unregistered":True}]
+    assert ready == [{"lite":True}]
+    assert launched[0][-1] in ("--lite","-Lite")
