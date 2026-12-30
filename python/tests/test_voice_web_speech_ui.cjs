@@ -57,7 +57,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
       requests.push(url);
       assert.equal(url, '/voice/config');
       return {ok: true, status: 200, headers: {get: () => 'application/json'}, async json() {
-        return {stt_provider: 'web_speech', silence_seconds: 5, local_voice_profile: {enrolled: true, count: 1, max_profiles: 5, enrollment_min_speech_seconds: 3}};
+        return {stt_provider: 'web_speech', silence_seconds: 5, local_voice_profile: {enrolled: false, count: 0, max_profiles: 5, enrollment_min_speech_seconds: 3}};
       }};
     }
   };
@@ -85,7 +85,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   assert.equal(recognitions[0].started, true);
   assert.equal(element('voice-enroll-btn').hidden, false, 'Profile control remains in the header during Web Speech');
   assert.equal(element('voice-enroll-btn').disabled, true, 'Profile enrollment cannot interrupt active recognition');
-  assert.equal(element('voice-enroll-btn').textContent, 'Add voice (1/5)');
+  assert.equal(element('voice-enroll-btn').textContent, 'Enroll voice');
   assert.deepEqual(requests, ['/voice/config']);
   const submitVoiceTurn = () => {
     element('msg-input').value = '';

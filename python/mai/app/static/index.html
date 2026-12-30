@@ -436,8 +436,8 @@
         }
         out.push('</tbody></table></div>');continue;
       } const heading=line.match(/^(#{1,4})\s+(.+)$/); if(heading){flush();closeList();const level=heading[1].length;out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);continue;}
-      const bullet=line.match(/^\s*[-*]\s+(.+)$/), ordered=line.match(/^\s*\d+\.\s+(.+)$/); if(bullet||ordered){flush();const wanted=bullet?'ul':'ol';if(listType!==wanted){closeList();listType=wanted;out.push(`<${wanted}>`);}out.push(`<li>${renderInline((bullet||ordered)[1])}</li>`);continue;}
-      if(line.startsWith('> ')){flush();closeList();out.push(`<blockquote>${renderInline(line.slice(2))}</blockquote>`);continue;} if(!line.trim()){flush();closeList();continue;} paragraph.push(line);
+      const bullet=line.match(/^\s*[-*+]\s+(.+)$/), ordered=line.match(/^\s*(\d{1,9})[.)]\s+(.+)$/); if(bullet||ordered){flush();const wanted=bullet?'ul':'ol';if(listType!==wanted){closeList();listType=wanted;const start=ordered?Number(ordered[1]):1;out.push(start!==1?`<ol start="${start}">`:`<${wanted}>`);}out.push(`<li>${renderInline(bullet?bullet[1]:ordered[2])}</li>`);continue;}
+      if(line.startsWith('> ')){flush();closeList();out.push(`<blockquote>${renderInline(line.slice(2))}</blockquote>`);continue;} if(!line.trim()){flush();let next=i+1;while(next<lines.length&&!lines[next].trim())next++;const following=lines[next]||'';const continues=listType==='ol'?/^\s*\d{1,9}[.)]\s+/.test(following):listType==='ul'&&/^\s*[-*+]\s+/.test(following);if(!continues)closeList();continue;} paragraph.push(line);
     }
     if(inCode)out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);flush();closeList();return out.join('');
   }

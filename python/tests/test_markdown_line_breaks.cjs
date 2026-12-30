@@ -30,4 +30,7 @@ const table = renderMarkdown('| 목 12/31 | 토 1/9 |\n| --- | --- |\n| 온유�
 assert.ok(table.includes('<td style="text-align:left">온유가 근무<br>09:00~20:00</td>'));
 assert.ok(table.includes('<td style="text-align:left">서코<br>드론 약속</td>'));
 assert.ok(renderMarkdown('| A |\n| --- |\n| \x60<br>\x60 |').includes('<td style="text-align:left"><code>&lt;br&gt;</code></td>'));
-console.log('Markdown 줄바꿈 회귀 테스트 통과');
+assert.equal(renderMarkdown('1. 첫째\n\n1. 둘째\n\n\n1. 셋째'), '<ol><li>첫째</li><li>둘째</li><li>셋째</li></ol>');
+assert.equal(renderMarkdown('3. 셋째\n\n4. 넷째\n\n문단\n\n1. 다시'), '<ol start="3"><li>셋째</li><li>넷째</li></ol><p>문단</p><ol><li>다시</li></ol>');
+assert.equal(renderMarkdown('- 첫째\n\n- 둘째\n\n1. 번호'), '<ul><li>첫째</li><li>둘째</li></ul><ol><li>번호</li></ol>');
+console.log('Markdown 줄바꿈 및 번호 목록 회귀 테스트 통과');

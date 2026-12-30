@@ -5,11 +5,19 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '..', 'mai/app/static/voice-input.js'), 'utf8');
 
-async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false}) {
+async function scenario({emptyFirst = false, longSpeech = false, failSecond = false, stopWhileTranscribing = false, needsEnrollment = false, mismatchFirst = false, invalidEmbeddingFirst = false, otherSpeaker = false, bargeIn = false, webBargeIn = false}) {
   const nodes = new Map();
   const listeners = {};
   const contexts = [];
   const recordingLengths = [];
+  const utterances = [], recognitions = [];
+  class SpeechRecognition {
+    constructor() {recognitions.push(this);}
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  let cancelledSpeech = 0, chatBusy = false;
   const sampleRate = 8000;
   let resolveFirstChunk;
   let sent = 0, transcribed = 0, microphoneStarts = 0, enrolled = !needsEnrollment, profileCount = needsEnrollment ? 0 : 1, enrollCalls = 0;
@@ -20,7 +28,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
         classList: {
           active: false,
           toggle(key, on) { if (key === 'active') this.active = on; },
-          contains(key) { return key === 'stop-mode' ? false : this.active; },
+          contains(key) { return key === 'stop-mode' ? chatBusy : this.active; },
         },
         setAttribute(k, v) { this.attrs[k] = v; },
         dispatchEvent() {},
@@ -46,8 +54,11 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async close() {}
   }
   const sandbox = {
-    document: {getElementById: elt, addEventListener(name, callback) {listeners[name] = callback;}},
-    window: {}, AudioContext, AbortController, Blob, FormData, Float32Array, ArrayBuffer, DataView,
+    document: {getElementById: elt, addEventListener(name, callback) {listeners[name] = callback;}, createElement() {return {set innerHTML(value) {this.textContent = value;}, querySelectorAll() {return [];}};}},
+    window: bargeIn || webBargeIn ? {SpeechRecognition, speechSynthesis: {cancel() {cancelledSpeech++;}, speak(value) {utterances.push(value);}}} : {},
+    setTimeout, clearTimeout,
+    SpeechSynthesisUtterance: class {}, renderMarkdown: text => text,
+    AudioContext, AbortController, Blob, FormData, Float32Array, ArrayBuffer, DataView,
     Event: class {},
     navigator: {mediaDevices: {async getUserMedia() {
       microphoneStarts++;
@@ -57,7 +68,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     async fetch(url, options) {
       let data;
       if (url === '/voice/config') {
-        data = {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, count: profileCount, max_profiles: 5, enrollment_min_speech_seconds: 3}};
+        data = {stt_provider: webBargeIn ? 'web_speech' : 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled, count: profileCount, max_profiles: 5, enrollment_min_speech_seconds: 3}};
       } else if (url === '/voice/activity') {
         const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
         assert.ok(audio.length <= 8 * sampleRate, 'VAD uses a bounded audio window');
@@ -163,7 +174,65 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(sent, 0);
     return;
   }
+  if (webBargeIn) {
+    assert.equal(recognitions.length, 1);
+    assert.equal(microphoneStarts, 0, 'Ordinary input uses Web Speech');
+    recognitions[0].onresult({resultIndex: 0, results: [{isFinal: true, 0: {transcript: '첫 요청'}}]});
+    recognitions[0].onend();
+    await flush();
+    assert.equal(sent, 1);
+    assert.equal(microphoneStarts, 1, 'Web Speech opens an enrolled-speaker monitor after submitting');
+    elt('msg-input').value = '';
+    listeners['mai:answer-complete']({detail: {text: '첫 답변'}});
+    const before = cancelledSpeech;
+    await feedSeconds(contexts[0], 3, 'other');
+    assert.equal(cancelledSpeech, before);
+    await feedSeconds(contexts[0], 3, true);
+    assert.equal(cancelledSpeech, before + 1);
+    await feedSeconds(contexts[0], 6);
+    assert.equal(sent, 2);
+    assert.equal(microphoneStarts, 2);
+    assert.deepEqual(recordingLengths, [3 * sampleRate]);
+    elt('msg-input').value = '';
+    listeners['mai:answer-complete']({detail: {text: '새 답변'}});
+    utterances.at(-1).onend();
+    await flush();
+    assert.equal(recognitions.length, 2, 'Normal Web Speech resumes when TTS finishes');
+    assert.equal(microphoneStarts, 2);
+    elt('mic-btn').handlers.click();
+    return;
+  }
   assert.equal(microphoneStarts, 1);
+  if (bargeIn) {
+    await feedSeconds(contexts[0], 3, true);
+    await feedSeconds(contexts[0], 6);
+    assert.equal(sent, 1);
+    assert.equal(microphoneStarts, 2, 'Resume recording before the agent answers');
+    elt('msg-input').value = '';
+    listeners['mai:answer-complete']({detail: {text: '긴 답변'}});
+    assert.equal(utterances.length, 1);
+    const before = cancelledSpeech;
+    await feedSeconds(contexts[1], 3, 'other');
+    assert.equal(cancelledSpeech, before, 'Reject another speaker without cancelling TTS');
+    assert.equal(sent, 1);
+    await feedSeconds(contexts[1], 3, true);
+    assert.equal(cancelledSpeech, before + 1, 'Verified voice interrupts TTS before transcription completes');
+    listeners['mai:answer-complete']({detail: {text: '늦게 도착한 이전 답변'}});
+    assert.equal(utterances.length, 1, 'A stale answer cannot speak over a verified utterance');
+    utterances[0].onend();
+    chatBusy = true;
+    await feedSeconds(contexts[1], 6);
+    assert.equal(sent, 2, 'Verified voice can replace a busy chat via its normal form');
+    assert.deepEqual(recordingLengths, [3 * sampleRate, 3 * sampleRate]);
+    assert.equal(microphoneStarts, 3);
+    elt('msg-input').value = '보존해야 할 작성 중인 메시지';
+    await feedSeconds(contexts[2], 3, true);
+    await feedSeconds(contexts[2], 6);
+    assert.equal(sent, 2, 'An existing draft must not be overwritten');
+    assert.equal(elt('msg-input').value, '보존해야 할 작성 중인 메시지');
+    elt('mic-btn').handlers.click();
+    return;
+  }
   if (otherSpeaker) {
     const context = contexts[0];
     await feedSeconds(context, 8, 'other');
@@ -236,6 +305,8 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   await scenario({invalidEmbeddingFirst: true});
   await scenario({needsEnrollment: true});
   await scenario({otherSpeaker: true});
+  await scenario({bargeIn: true});
+  await scenario({webBargeIn: true});
   await scenario({longSpeech: true});
   await scenario({longSpeech: true, failSecond: true});
   await scenario({longSpeech: true, stopWhileTranscribing: true});

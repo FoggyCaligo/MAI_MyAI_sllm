@@ -54,6 +54,7 @@
   let modeRevision = 0;
   let webRecognition = null;
   let enrollmentFull = false;
+  let monitorWanted = false;
 
   function showEnrollment(profile) {
     if (typeof profile?.enrolled !== 'boolean') throw new Error('Invalid local voice profile configuration.');
@@ -90,6 +91,7 @@
     mic.title = enabled ? 'Stop listening' : 'Start listening';
     mic.setAttribute('aria-label', mic.title);
     if (!enabled) {
+      monitorWanted = false;
       modeRevision += 1;
       finishingCapture?.controller.abort();
       finishingCapture = null;
@@ -121,11 +123,11 @@
   }
 
 
-  function submitRecognizedText(recognized) {
+  function submitRecognizedText(recognized, verified = false) {
     if (!recognized.trim()) throw new Error('Empty speech recognition result.');
     const form = document.getElementById('chat-form');
     const send = document.getElementById('send-btn');
-    if (!voiceMode || input.value.trim() || send.classList.contains('stop-mode')) {
+    if (!voiceMode || input.value.trim() || (!verified && send.classList.contains('stop-mode'))) {
       setStatus('Auto-send skipped: voice mode off, draft in progress, or chat busy.', true);
       return false;
     }
@@ -191,7 +193,10 @@
         return;
       }
       try {
-        submitRecognizedText(finalText);
+        if (submitRecognizedText(finalText) && config.local_voice_profile.enrolled) {
+          monitorWanted = true;
+          void start(false, '', true);
+        }
       } catch (error) {
         setStatus('Browser speech failed: ' + error.message, true);
         setVoiceMode(false);
@@ -208,14 +213,25 @@
   }
 
   function resumeAfterAnswer() {
-    if (!voiceMode || active || finishingCapture || webRecognition || starting || currentUtterance) return;
+    if (!voiceMode || currentUtterance) return;
+    monitorWanted = false;
+    if (active?.interruptOnly && active.lastSpeechEnd === null) {
+      // Return to the configured Web Speech provider when the answer ends,
+      // but do not discard a verified utterance already being recorded.
+      const revision = modeRevision;
+      void finish(true).then(() => {
+        if (voiceMode && revision === modeRevision) void start();
+      });
+      return;
+    }
+    if (active || finishingCapture || webRecognition || starting) return;
     void start();
   }
 
   function finishTts(error = '') {
     currentUtterance = null;
     ttsError = error;
-    if (error) setStatus('');
+    if (error) setStatus(active ? 'Listening…' : '');
     resumeAfterAnswer();
   }
 
@@ -237,6 +253,12 @@
 
   document.addEventListener('mai:answer-complete', event => {
     if (!ttsEnabled || !event.detail?.text) { resumeAfterAnswer(); return; }
+    // A verified local utterance takes precedence over a late previous answer.
+    if (voiceMode && ((active && !active.enrolling && active.lastSpeechEnd !== null) ||
+        (finishingCapture && !finishingCapture.enrolling))) {
+      monitorWanted = false;
+      return;
+    }
     try {
       const synth = window.speechSynthesis;
       if (typeof synth?.speak !== 'function') {
@@ -439,7 +461,12 @@
         }
         capture.checkedThrough = coreEnd;
         discardSamplesBefore(capture, Math.max(capture.bufferStart, coreEnd - speakerContextSamples));
-        if (matchedCore) setStatus('Listening · verified voice detected');
+        if (matchedCore) {
+          // Never interrupt on raw microphone activity or a rejected speaker.
+          // Leave the verified PCM intact for the next normal chat submission.
+          if (currentUtterance) stopTts();
+          setStatus('Listening · verified voice detected');
+        }
         else if (result.rejected_segments > 0) setStatus('Other or unverified voice ignored · listening…', true);
         while (capture.verifiedCount > capture.chunkSamples) {
           const count = Math.min(capture.chunkSamples, capture.verifiedCount - capture.chunkTailSamples);
@@ -518,6 +545,7 @@
     capture.stream.getTracks().forEach(track => track.stop());
     let retryAfterRecoverableVoiceFailure = false;
     let retryNotice = "";
+    let continueListening = false;
     try {
       await capture.context.close();
       if (discard || !voiceMode || revision !== modeRevision) return;
@@ -544,7 +572,9 @@
       await capture.transcription;
       if (!voiceMode || revision !== modeRevision) return;
       if (capture.transcriptionError) throw capture.transcriptionError;
-      submitRecognizedText(capture.transcripts.join(' '));
+      const submitted = submitRecognizedText(capture.transcripts.join(' '), true);
+      if (capture.interruptOnly && submitted) monitorWanted = true;
+      continueListening = true;
     } catch (error) {
       if (capture.enrolling && voiceMode && revision === modeRevision) {
         setVoiceMode(false);
@@ -566,12 +596,14 @@
     } finally {
       if (finishingCapture === capture) finishingCapture = null;
     }
-    if (retryAfterRecoverableVoiceFailure && voiceMode && revision === modeRevision) {
-      await start(false, retryNotice);
+    if ((retryAfterRecoverableVoiceFailure || continueListening) && voiceMode && revision === modeRevision) {
+      // Open a fresh verified capture while the submitted turn is still running
+      // and keep it open during TTS. The normal form replaces an active job.
+      await start(false, retryNotice, capture.interruptOnly && monitorWanted);
     }
   }
 
-  async function start(enrolling = false, retryNotice = "") {
+  async function start(enrolling = false, retryNotice = "", interruptOnly = false) {
     if (starting || active || finishingCapture || webRecognition || !voiceMode) return;
     const revision = modeRevision;
     starting = true;
@@ -586,7 +618,8 @@
       if (!voiceMode || revision !== modeRevision) return;
       showEnrollment(config.local_voice_profile);
       let webSpeechStartupError = null;
-      if (!enrolling && config.stt_provider === 'web_speech') {
+      if (interruptOnly && (!monitorWanted || !config.local_voice_profile.enrolled)) return;
+      if (!enrolling && !interruptOnly && config.stt_provider === 'web_speech') {
         if (!voiceMode || revision !== modeRevision) return;
         try {
           startWebSpeech(config, revision);
@@ -620,7 +653,7 @@
         throw new Error('Invalid voice recording limits.');
       }
       const stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
-      if (!voiceMode || revision !== modeRevision) {
+      if (!voiceMode || revision !== modeRevision || (interruptOnly && !monitorWanted)) {
         stream.getTracks().forEach(track => track.stop());
         return;
       }
@@ -637,7 +670,7 @@
         Math.floor((maxBytes - wavHeaderBytes) / pcmSampleBytes),
       );
       const capture = {
-        stream, context, source, processor, chunks: [], enrolling,
+        stream, context, source, processor, chunks: [], enrolling, interruptOnly,
         sampleRate: context.sampleRate,
         sampleCount: 0, bufferStart: 0, checkedThrough: 0, lastCheck: 0, checking: false,
         chunkStart: null, lastSpeechEnd: null,
@@ -676,10 +709,16 @@
         ? `Web Speech startup failed (${webSpeechStartupError.message}); Local STT listening…`
         : retryNotice ? `${retryNotice} Listening again...` : 'Listening · sends after the configured pause', Boolean(retryNotice));
     } catch (error) {
-      if (voiceMode && revision === modeRevision) setVoiceMode(false);
-      setStatus(`Microphone failed: ${error.message}`, true);
+      if (interruptOnly) {
+        // Do not resume unverified Web Speech while the answer is speaking.
+        setStatus(`Verified interruption unavailable: ${error.message}`, true);
+      } else {
+        if (voiceMode && revision === modeRevision) setVoiceMode(false);
+        setStatus(`Microphone failed: ${error.message}`, true);
+      }
     } finally {
       starting = false;
+      if (interruptOnly && !monitorWanted && !currentUtterance && voiceMode && revision === modeRevision && !active) void start();
     }
   }
 
