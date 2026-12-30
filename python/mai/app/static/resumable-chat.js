@@ -181,7 +181,7 @@
     const openEntries = existingEntries
       ? Array.from(existingEntries.querySelectorAll('details.tool-entry'), entry => entry.open)
       : [];
-    const wasOpen = panel?.open ?? true;
+    const wasOpen = panel?.open ?? false;
 
     if (!panel) {
       panel = document.createElement('details');
