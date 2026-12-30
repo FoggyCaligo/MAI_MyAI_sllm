@@ -18,3 +18,7 @@ GAIA의 `run_gaia.py` 역시 `GET /login/session` → `X-MAI-Preauth-Session` �
 동일 세션 9회 실패는 허용, 10회째는 3600초 잠금, 다른 세션은 영향 없음, 1시간 경과 시 다시 시도, 로그인 성공 시 실패 횟수 초기화를 단위 테스트로 확인해야 함.
 
 구현 근거: `mai/app/server.py`의 `browser_login_session`·`login`, `mai/app/login_rate_limit.py`, `mai/app/static/index.html`. 테스트는 `tests/test_login_ip_lockout.py`와 `tests/test_login_password_contract.py`를 참고함. 실제 Windows Funnel 종단간 동작은 별도 환경에서 확인해야 함.
+
+## 로그인 유지와 폐기
+
+인증 세션은 본체의 Git 제외 경로 `.mai-local/auth-sessions.sqlite3`에 저장한다. 토큰 원문은 저장하지 않으며 로그인 ID별 한 개의 활성 세션 정책과 기존 만료 정책을 유지한다. 서버를 재시작해도 같은 브라우저 세션 토큰으로 인증할 수 있다. 기존 RAM 세션에서 처음 전환할 때는 한 번 다시 로그인해야 한다. 계정 제거 또는 비밀번호·권한 변경 시 이전 토큰은 무효다. 명시적 로그아웃은 서버의 해당 토큰 해시를 삭제한다. 네트워크 오류·서버 장애·시간 초과만으로 인증 토큰을 삭제하지 않으며, MAI의 인증 거부 응답과 구분하여 복구를 재시도한다. 로그아웃 응답을 확인하지 못하면 다시 시도하도록 안내한다.
