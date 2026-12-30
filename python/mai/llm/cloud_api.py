@@ -90,6 +90,34 @@ def configured_models() -> tuple[str, ...]:
                 models.append(f"{provider}:{model}")
     return tuple(dict.fromkeys(models))
 
+def _openrouter_private_routing(model: str) -> dict[str, Any] | None:
+    """Apply a configured inference-host allowlist to an exact model namespace."""
+    raw = os.environ.get("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST", "{}")
+    try:
+        policy = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("Invalid OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST JSON") from exc
+    if not isinstance(policy, dict) or any(
+        not isinstance(namespace, str) or not namespace or namespace != namespace.strip()
+        or "/" in namespace or namespace != namespace.lower()
+        or not isinstance(providers, list) or not providers
+        or any(not isinstance(provider, str) or not provider
+               or provider != provider.strip() or any(ch.isspace() for ch in provider)
+               for provider in providers)
+        for namespace, providers in policy.items()
+    ):
+        raise ValueError("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST must map model namespaces to nonempty provider slug lists")
+    namespace, separator, _ = model.partition("/")
+    if not separator or namespace.lower() not in policy:
+        return None
+    return {
+        "only": list(policy[namespace.lower()]),
+        "data_collection": "deny",
+        "zdr": True,
+        "allow_fallbacks": False,
+    }
+
+
 class CloudAPIAdapter:
     def __init__(self, provider: str, config: ModelConfig) -> None:
         if provider not in PROVIDER_ENDPOINTS:
@@ -132,8 +160,8 @@ class CloudAPIAdapter:
                 result = response.json()
             if self.provider == "openrouter" and isinstance(result, dict):
                 usage = result.get("usage") or {}
-                logger.info("OpenRouter requested_tier=%s actual_tier=%s elapsed_seconds=%.3f cost=%s",
-                            active_tier, result.get("service_tier", "unknown"),
+                logger.info("OpenRouter requested_tier=%s actual_tier=%s provider=%s elapsed_seconds=%.3f cost=%s",
+                            active_tier, result.get("service_tier", "unknown"), result.get("provider", "unknown"),
                             time.monotonic() - started, usage.get("cost"))
             return result
         try:
@@ -166,6 +194,10 @@ class CloudAPIAdapter:
             ),
             "stream": False,
         }
+        if self.provider == "openrouter":
+            routing = _openrouter_private_routing(self.config.model)
+            if routing is not None:
+                payload["provider"] = routing
         if request.tools:
             payload["tools"] = [dict(tool) for tool in request.tools]
         if self.config.max_output_tokens is not None:

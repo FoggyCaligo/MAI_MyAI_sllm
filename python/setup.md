@@ -212,3 +212,8 @@ Linux에서는 `./mai.sh setup`에서 설치한 호스트 캐시 Python으로 `-
 ### OpenRouter service tier
 
 Set `OPENROUTER_SERVICE_TIER=flex` in .env to request Flex, or use default/priority. Unset defaults to default. Set `OPENROUTER_FLEX_FALLBACK=true` to retry once at normal pricing on timeout or HTTP 429/502/503/504; a timed-out request may still incur charges. `OPENROUTER_FLEX_TIMEOUT=120` controls the HTTP timeout in seconds. Logs record requested and reported tiers, elapsed time and reported cost when available. Provider support is required. Restart MAI after changing .env.
+
+
+### OpenRouter 제공자 개인정보 보호 제한
+
+`.env`의 `OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST='{"deepseek":["deepinfra"]}'`는 DeepSeek 모델 네임스페이스의 요청을 DeepInfra에만 전달한다. 허용한 제공자에서만 추론하고 데이터 수집 금지, ZDR 및 제공자 자동 전환 금지를 요청에 적용한다. Flex에서 일반 요금제로 재시도해도 동일한 제한을 유지한다. 허용 제공자가 없으면 오류로 처리하며, 다른 모델에는 이 정책을 추가하지 않는다. 적용 후 MAI를 재시작한다. OpenRouter 계정의 개인정보 설정에서 Safety Retention도 제외하면 더 엄격한 ZDR 정책을 적용할 수 있다. 외부 추론 서비스 자체의 개인정보 처리 및 지역 정책은 별도로 확인해야 한다.
