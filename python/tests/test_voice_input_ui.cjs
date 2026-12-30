@@ -31,23 +31,28 @@ async function run() {
     window: {}, navigator: {mediaDevices: {async getUserMedia() {return {getTracks() {return [{stop() {}}];}};}}},
     AudioContext, AbortController, Blob, FormData, ArrayBuffer, DataView, Float32Array, Event: class {},
     authHeaders: () => ({}),
-    async fetch(path) {
+    async fetch(path, options) {
       calls.push(path);
-      const data = path === '/voice/config'
-        ? {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024}
+      let data = path === '/voice/config'
+        ? {stt_provider: 'local', silence_seconds: 5, max_recording_seconds: 120, max_recording_bytes: 20 * 1024 * 1024, local_voice_profile: {enrolled: true, enrollment_min_speech_seconds: 3}}
         : path === '/voice/activity' ? {speech_start_seconds: 0, speech_end_seconds: 0.1} : {text: '응'};
+      if (path === '/voice/speaker-activity') {
+        const audio = new Int16Array(await options.body.get('file').arrayBuffer(), 44);
+        const first = audio.findIndex(x => x !== 0), last = audio.findLastIndex(x => x !== 0);
+        data = {segments: first < 0 ? [] : [{start_seconds: first / 16000, end_seconds: (last + 1) / 16000}], rejected_segments: 0};
+      }
       return {ok: true, status: 200, headers: {get() {return 'application/json';}}, async json() {return data;}};
     }
   };
   vm.runInNewContext(source, sandbox);
-  const flush = async () => {for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));};
+  const flush = async () => {for (let i = 0; i < 40; i++) await new Promise(resolve => setImmediate(resolve));};
   element('mic-btn').handlers.click();
   await flush();
   assert.equal(element('upload-status').textContent, 'Listening · sends after the configured pause');
   context.currentTime = 0.1;
   processor.onaudioprocess({inputBuffer: {getChannelData() {return new Float32Array(1600).fill(0.2);}}});
   context.currentTime = 6;
-  processor.onaudioprocess({inputBuffer: {getChannelData() {return new Float32Array(94400);}}});
+  processor.onaudioprocess({inputBuffer: {getChannelData() {return new Float32Array(110400);}}});
   await flush();
   assert.equal(calls.filter(path => path === '/voice/transcribe').length, 1);
   assert.equal(sent, 1);
@@ -56,5 +61,5 @@ async function run() {
 
 (async () => {
   await run();
-  console.log('PASS: short voice input submitted without speaker registration.');
+  console.log('PASS: short voice input submitted with an enrolled local profile.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

@@ -250,3 +250,82 @@ def test_invalid_internal_reasoning_state_fails_before_request(state):
     with pytest.raises(ModelProtocolError):
         _openai_messages([{"role": "assistant", "content": "", "reasoning_state": state,
                            "_provider_state_source": source}], provider_state_source=source)
+def test_flex_fallback(monkeypatch):
+    import asyncio
+    import httpx
+    from mai.llm import cloud_api
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setenv("OPENROUTER_SERVICE_TIER", "flex")
+    monkeypatch.setenv("OPENROUTER_FLEX_FALLBACK", "true")
+    monkeypatch.setenv("OPENROUTER_FLEX_TIMEOUT", "120")
+    calls = []
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def post(self, endpoint, json, headers):
+            calls.append(json["service_tier"])
+            req = httpx.Request("POST", endpoint)
+            if len(calls) == 1:
+                return httpx.Response(503, request=req)
+            return httpx.Response(200, request=req, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    asyncio.run(adapter.chat(ChatRequest(messages=())))
+    assert calls == ["flex", "default"]
+
+
+@pytest.mark.parametrize("model", ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash"])
+def test_private_provider_policy_is_preserved_on_flex_retry(monkeypatch, model):
+    import asyncio
+    import httpx
+    from mai.llm import cloud_api
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setenv("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST", '{"deepseek":["deepinfra"]}')
+    monkeypatch.setenv("OPENROUTER_SERVICE_TIER", "flex")
+    monkeypatch.setenv("OPENROUTER_FLEX_FALLBACK", "true")
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def post(self, endpoint, json, headers):
+            calls.append(json)
+            req = httpx.Request("POST", endpoint)
+            if len(calls) == 1:
+                return httpx.Response(503, request=req)
+            return httpx.Response(200, request=req, json={"choices": [
+                {"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model=model))
+    asyncio.run(adapter.chat(ChatRequest(messages=())))
+    assert [call["service_tier"] for call in calls] == ["flex", "default"]
+    assert all(call["provider"] == {
+        "only": ["deepinfra"], "data_collection": "deny", "zdr": True,
+        "allow_fallbacks": False,
+    } for call in calls)
+
+
+def test_private_provider_policy_does_not_change_other_models(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST", '{"deepseek":["deepinfra"]}')
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="openai/gpt-6-luna"))
+    assert "provider" not in adapter._openai_payload(ChatRequest(messages=()))
+    direct = CloudAPIAdapter("openai", ModelConfig(model="deepseek/deepseek-v4-pro"))
+    assert "provider" not in direct._openai_payload(ChatRequest(messages=()))
+
+
+@pytest.mark.parametrize("invalid", ["not-json", "null", '{"deepseek":[]}', '{"deepseek":"deepinfra"}'])
+def test_invalid_private_provider_policy_fails_before_request(monkeypatch, invalid):
+    monkeypatch.setenv("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST", invalid)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="deepseek/deepseek-v4-pro"))
+    with pytest.raises(ValueError, match="OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST"):
+        adapter._openai_payload(ChatRequest(messages=()))

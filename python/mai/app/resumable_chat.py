@@ -34,6 +34,7 @@ async def _execute_chat(
     principal: object,
     *,
     on_tool_execution=None,
+    on_tool_start=None,
     on_model_turn=None,
     on_round_timing=None,
     on_model_stream_progress=None,
@@ -73,6 +74,7 @@ async def _execute_chat(
             verify=request.verify,
             **({"attachments": attachments} if attachments else {}),
             on_tool_execution=on_tool_execution,
+            on_tool_start=on_tool_start,
             on_model_turn=on_model_turn,
             on_round_timing=on_round_timing,
             on_model_stream_progress=on_model_stream_progress,
@@ -123,6 +125,15 @@ async def _run_job(*, job_id: str, request: server.ChatRequest, principal: objec
         async with chat_job_store.lock_for(principal.user_id):
             chat_job_store.mark_running(job_id)
             current_round: int | None = None
+
+            def publish_tool_start(round_number: int, call: object) -> None:
+                chat_job_store.start_tool(
+                    job_id, round_number=round_number, name=call.name, arguments=call.arguments,
+                )
+                audit.append(
+                    job_id, "tool_log", "", round_number=round_number, status="running",
+                    details={"name": call.name, "arguments": call.arguments},
+                )
 
             def publish_tool(execution: object) -> None:
                 payload = server._tool_payload(execution)
@@ -229,6 +240,7 @@ async def _run_job(*, job_id: str, request: server.ChatRequest, principal: objec
             status_code, payload = await _execute_chat(
                 request, principal,
                 on_tool_execution=publish_tool,
+                on_tool_start=publish_tool_start,
                 on_model_turn=publish_model_turn,
                 on_round_timing=publish_round_timing,
                 on_model_stream_progress=publish_model_stream_progress,

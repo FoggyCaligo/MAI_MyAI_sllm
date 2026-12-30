@@ -15,13 +15,13 @@ from typing import Any, Mapping, Sequence, Callable
 import httpx
 
 from ..agent.guards import GuardConfig
-from ..agent.loop import ModelTurnObserver, ToolExecution, ToolExecutionObserver, VerificationRejectionObserver, VerificationAuditObserver
+from ..agent.loop import ModelTurnObserver, ToolExecution, ToolExecutionObserver, ToolStartObserver, VerificationRejectionObserver, VerificationAuditObserver
 from ..agent.runtime import AgentRuntime
 from ..agent.tool_results import ToolResultStore, register_tool_result_tools
 from ..agent.verification import FinalGroundingVerifier
 from ..llm.models import ModelConfig, model_generation_limit
 from ..llm.llamacpp import LlamaCppAdapter
-from ..llm.cloud_api import CloudAPIAdapter, configured_models
+from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models
 from ..llm.llamacpp_router import SingleResidentRouter
 from ..memory.admission import (
     should_skip_recall_without_new_facts,
@@ -151,21 +151,34 @@ class MAIRuntime:
         cwd: str | Path | None = None,
         max_inline_tool_result_chars: int | None = None,
     ) -> None:
-        if not model.strip():
+        if not model.strip() and llm_backend != "lite":
             raise ValueError("model must be non-empty")
         if max_inline_tool_result_chars is None:
             max_inline_tool_result_chars = int(os.environ.get("MAX_INLINE_TOOL_RESULT_CHARS", "10666"))
         if max_inline_tool_result_chars < 1024:
             raise ValueError("max_inline_tool_result_chars must be >= 1024")
         self.download_links = DownloadLinkStore()
-        self.cwd = cwd
-        if llm_backend != "llamacpp":
-            raise ValueError("LLM_BACKEND must be llamacpp")
+        self.cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd()
+        if llm_backend not in {"llamacpp", "lite"}:
+            raise ValueError("LLM_BACKEND must be llamacpp or lite")
         self.llm_backend = llm_backend
         self.llamacpp_host = llamacpp_host
         self.model = model
         self._selected_model_store = SelectedModelStore(memory_db_path)
         self.selected_model = self._selected_model_store.read(configured_default=model)
+        if llm_backend == "lite":
+            cloud = configured_models()
+            explicit = os.environ.get("MAI_LITE_MODEL", "").strip()
+            if explicit and explicit not in cloud:
+                raise ValueError("MAI_LITE_MODEL must be an available configured cloud model")
+            candidates = (explicit, model, self.selected_model)
+            self.model = next((name for name in candidates if name in cloud), "")
+            if not self.model and len(cloud) == 1:
+                self.model = cloud[0]
+            if not self.model:
+                raise ValueError("Lite mode requires a configured cloud model; set MAI_LITE_MODEL")
+            if self.selected_model not in cloud:
+                self.selected_model = self.model
         self.max_inline_tool_result_chars = max_inline_tool_result_chars
         self.upload_root = Path(upload_root).expanduser().resolve(strict=False)
         self.upload_root.mkdir(parents=True, exist_ok=True)
@@ -188,7 +201,7 @@ class MAIRuntime:
         self._fact_extractors: dict[str, ModelFactExtractor] = {}
         self._llamacpp_execution_lock = asyncio.Lock()
         # Memory admission and monitoring belong to the shared gateway on port 8080.
-        self._llamacpp_router = SingleResidentRouter(self.llamacpp_host)
+        self._llamacpp_router = None if llm_backend == "lite" else SingleResidentRouter(self.llamacpp_host)
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._memory_tasks_by_user: dict[str, asyncio.Task[None]] = {}
 
@@ -217,7 +230,7 @@ class MAIRuntime:
                 adapter = CloudAPIAdapter(
                     provider, ModelConfig(model=raw_model, think=True,
                         max_output_tokens=model_generation_limit("CLOUD_MAX_OUTPUT_TOKENS", 8192)))
-            elif ":" in clean_model:
+            elif self.llm_backend == "lite" or ":" in clean_model:
                 raise ValueError("Cloud model not allowlisted in .env")
             else:
                 adapter = LlamaCppAdapter(
@@ -236,6 +249,8 @@ class MAIRuntime:
         if extractor is None:
             if clean_model in configured_models():
                 adapter = self._adapter_for(clean_model)
+            elif self.llm_backend == "lite":
+                raise ValueError("Local models are disabled in lite mode")
             else:
                 adapter = LlamaCppAdapter(
                     ModelConfig(model=clean_model, host=self.llamacpp_host, think=False),
@@ -245,7 +260,9 @@ class MAIRuntime:
             self._fact_extractors[clean_model] = extractor
         return extractor
 
-    async def list_models(self) -> tuple[str, ...]:
+    async def list_models(self, *, refresh_cloud: bool = True) -> tuple[str, ...]:
+        if self.llm_backend == "lite":
+            return await refresh_configured_models() if refresh_cloud else configured_models()
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.get(self.llamacpp_host.rstrip("/") + "/v1/models")
             response.raise_for_status()
@@ -257,10 +274,13 @@ class MAIRuntime:
             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
                 raise RuntimeError("llama.cpp model entry is missing id")
             names.append(entry["id"])
-        return tuple(names) + configured_models()
+        cloud = await refresh_configured_models() if refresh_cloud else configured_models()
+        return tuple(names) + cloud
 
     def model_labels(self) -> dict[str, str]:
         """UI labels for exact configured GGUF identities, not inferred aliases."""
+        if self.llm_backend == "lite":
+            return {name: name for name in configured_models()}
         from portable.llamacpp_model_catalog import from_settings
         root = Path(__file__).resolve().parents[2]
         catalog = from_settings(root)
@@ -270,6 +290,10 @@ class MAIRuntime:
 
     def model_supports_projector_vision(self, model: str) -> bool:
         """Use the exact GGUF preset's projector mapping, never a global flag."""
+        if model in configured_models():
+            return False
+        if self.llm_backend == "lite":
+            raise ValueError("Local models are disabled in lite mode")
         from portable.llamacpp_model_catalog import from_settings
         root = Path(__file__).resolve().parents[2]
         catalog = from_settings(root)
@@ -287,13 +311,18 @@ class MAIRuntime:
         and background memory inference; the router lock protects each
         individual model transaction.
         """
+        if model.startswith("openrouter:"):
+            await refresh_configured_models()
         if model in configured_models():
             self._selected_model_store.write(model)
             self.selected_model = model
             return model
+        provider, separator, _ = model.partition(":")
+        if separator and provider in PROVIDER_ENDPOINTS:
+            raise ValueError(f"Cloud model not allowlisted in .env: {model}")
         if self.llm_backend != "llamacpp" or self._llamacpp_router is None:
             raise RuntimeError("Explicit model preload requires llama.cpp router mode")
-        if model not in await self.list_models():
+        if model not in await self.list_models(refresh_cloud=False):
             raise ValueError(f"Requested GGUF model is not registered: {model}")
         # A previous turn's memory extractor must not evict the freshly selected
         # model immediately after this endpoint acknowledges successful loading.
@@ -361,6 +390,7 @@ class MAIRuntime:
         user_created_at: float | None = None,
         verify: bool = True,
         on_tool_execution: ToolExecutionObserver | None = None,
+        on_tool_start: ToolStartObserver | None = None,
         on_model_turn: ModelTurnObserver | None = None,
         on_round_timing: Callable[[int, dict[str, Any]], None] | None = None,
         on_model_timeout_diagnostic: Callable[[int, dict[str, Any]], None] | None = None,
@@ -377,7 +407,14 @@ class MAIRuntime:
         selected_model = (
             self.model if principal.role is AccessRole.TRIAL else self.selected_model
         ) if model is None else model.strip()
-        if selected_model not in await self.list_models():
+        provider, separator, _ = selected_model.partition(":")
+        if separator and provider in PROVIDER_ENDPOINTS:
+            if selected_model.startswith("openrouter:"):
+                await refresh_configured_models()
+            registered = configured_models()
+        else:
+            registered = await self.list_models(refresh_cloud=False)
+        if selected_model not in registered:
             raise ValueError(f"Requested model is not registered: {selected_model}")
         model_prompt, inline_images = await prepare_main_image_input(
             prompt=prompt, attachments=attachments, principal=principal,
@@ -435,6 +472,7 @@ class MAIRuntime:
                     prior_messages=messages,
                     images=inline_images,
                     on_tool_execution=on_tool_execution,
+                    on_tool_start=on_tool_start,
                     on_model_turn=on_model_turn,
                     on_round_timing=on_round_timing,
                     on_model_timeout_diagnostic=on_model_timeout_diagnostic,

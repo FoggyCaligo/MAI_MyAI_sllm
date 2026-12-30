@@ -4,25 +4,36 @@
 
 현재 `settings.yaml`에서 `MAI_VERIFIER_ENABLED: false`이므로 최종답변 검증은 **요청에서 활성화한 경우**에 실행한다. UI 체크박스 또는 `ChatRequest.verify=true`로 활성화할 수 있다. `MAI_ANSWER_QUALITY_REVIEW=false`는 검증기가 활성화되었을 때의 **추가 품질 검토 단계만** 끄는 값이다.
 
+## 헤더의 방패 표시
+
+헤더 방패를 켜면 다음 채팅 요청에 `verify: true`가 들어가며 실제 `FinalGroundingVerifier`를 구성한다.
+브라우저 초기화 시 `/health`의 `verifier_default_enabled`를 적용하므로 새로고침 시 서버 기본값으로 돌아간다.
+검증 OFF는 도구 실행 차단이나 접근 권한 변경이 아니다. ON은 추가 모델 호출 및 교정으로 latency·토큰 비용을 늘릴 수 있다.
+
+현재 `critical`은 답변 정렬 실패(품질 검토가 켜진 경우), 작업 결과의 모순·미확인 및 명백한 사실 모순을 차단한다.
+수치 근거 부족·단순 증거 누락·범위 확대·정보 부족 등은 별도로 발견해도 비차단 경고가 될 수 있다.
+모든 유효한 이슈를 차단하고 싶다면 `MAI_VERIFIER_BLOCKING_MODE: strict`를 지정하고 재시작한다.
+검증 성공은 모든 답변이 참이라는 보증이 아니며, 같은 모델의 자체 검토 및 전달된 근거의 범위에 의존한다.
+
 ## 검증 순서와 설정
 
-Main·Verifier·기억 추출은 현재 UI에서 선택한 동일 llama.cpp GGUF를 사용한다. 서로 다른 모델을 지정하는 `VERIFIER_MODEL` 구성은 폐기했다. 검증 초안마다 **단일 구조화 모델 호출**로 활성화된 수치·사실·작업 근거·품질 프롬프트를 통합한다. Python 수치 사전 검사는 모델 호출 없이 먼저 실행된다. 배포 `settings.yaml`에는 `MAI_VERIFIER_BLOCKING_MODE: critical`이 지정되어 있다. `critical`은 입증된 중대한 문제 위주로 차단하고 `strict`는 모든 유효한 이슈를 차단한다. 직접 `FinalGroundingVerifier`를 생성하면 기본 모드는 `strict`다. 모델의 문맥 상한은 llama.cpp 런처 설정을 따르며 추가 백엔드로 fallback하지 않는다.
+Main·Verifier·기억 추출은 현재 UI에서 선택한 동일 모델(로컬 GGUF 또는 OpenRouter/OpenAI/Anthropic)을 사용한다. Lite에서도 검증을 사용할 수 있다. 서로 다른 모델을 지정하는 `VERIFIER_MODEL` 구성은 폐기했다. 검증 초안마다 **단일 구조화 모델 호출**로 활성화된 수치·사실·작업 근거·품질 프롬프트를 통합한다. Python 수치 사전 검사는 모델 호출 없이 먼저 실행된다. 배포 `settings.yaml`에는 `MAI_VERIFIER_BLOCKING_MODE: critical`이 지정되어 있다. `critical`은 입증된 중대한 문제 위주로 차단하고 `strict`는 모든 유효한 이슈를 차단한다. 직접 `FinalGroundingVerifier`를 생성하면 기본 모드는 `strict`다. 로컬 모델의 문맥 상한은 llama.cpp 런처 설정을 따른다. 클라우드는 공급자의 구조화 응답 지원 여부에 의존하며 추가 백엔드로 fallback하지 않는다.
 
 1. **수치 사전 검사:** Python이 `conversation_context`의 유저 발화와 현재 요청의 성공한 도구 결과에서 수치·날짜를 대조한다. 단순 표기 불일치는 통합 모델 요청 내 수치검증 기준으로 보내며 Python 예외는 오류로 유지한다.
-2. **통합 최종 검토:** 단일 호출에서 현재 답변 후보의 주장, 근거 범위, 날짜, 외부 작업 성공 여부를 확인한다. 수치검증 프롬프트나 수치 전용 응답 스키마를 이 호출에 섞지 않는다.
+2. **통합 최종 검토:** 단일 호출에서 현재 답변 후보의 주장, 근거 범위, 날짜, 외부 작업 성공 여부를 확인한다. 활성화된 수치·사실·작업 근거·품질 기준과 하나의 통합 JSON 스키마를 이 호출에 포함한다.
 3. **독립 설정:** `MAI_VERIFIER_NUMERIC`, `MAI_VERIFIER_FACTUAL`, `MAI_VERIFIER_ACTION_GROUNDING`, `MAI_ANSWER_QUALITY_REVIEW`를 각각 true/false로 설정한다. `mai/agent/verifier_prompts/`의 해당 md 파일만 통합 프롬프트에 포함한다. 요청당 정상 모델 검증 호출은 1회이고 형식·통신 재시도는 예외다.
 
 수치 정규화는 `Decimal`의 문맥 정밀도에 의존하지 않는다. 큰 정수·긴 소수의 유효 자릿수를 유지하고, `만·억` 환산은 십진 지수만 이동한다. 소수부 끝의 불필요한 0만 제거하며 큰 숫자를 생략하거나 정규화 예외를 성공으로 처리하지 않는다.
 
 `MAI_ANSWER_QUALITY_REVIEW=true`면 품질 검토를 실행하고 `false`면 생략한다. 배포 `settings.yaml`은 `false`이며 설정을 로드하지 않고 검증기를 직접 생성해도 기본값은 `false`다. 명시적으로 `true`로 설정하면 기존 Quality Review를 활성화할 수 있다. 환경변수 > `.env` > YAML 순이며 대소문자를 제외한 정확한 `true`·`false`만 허용한다. 품질 검토는 통합 모델 호출의 검증 기준에 포함되며 추가 정상 모델 호출을 발생시키지 않는다. 기존 `.env` 또는 프로세스 환경변수에 `MAI_ANSWER_QUALITY_REVIEW=false`가 있으면 배포 기본값보다 우선한다. 이 설정으로 수치·사실 검사를 끌 수 없다.
 
-사실 검토의 필수 결과는 `evidence_verdict`, `action_verdict`, `claims`, `reasons`, `retry_summary`다. 수치 사전 검사의 의미 검토는 별도의 `numeric_verdict` 및 `reason` 구조화 응답을 사용하며, 최종 사실검토에는 수치 전용 필드가 없다. 품질 검토는 `alignment_verdict`, `coverage_verdict`, `coverage_reasons` 등을 반환한다. 주장 결함은 `scope_expansion`, `contradiction`, `unsupported_inference`, `missing_evidence`로 구분한다.
+통합 응답의 스키마에는 `numeric_verdict`, `numeric_reason`, `evidence_verdict`, `action_verdict`, `claims`, `reasons`, `retry_summary` 등이 함께 있다. 비활성화된 기준은 skipped 처리한다. 품질 검토는 `alignment_verdict`, `coverage_verdict`, `coverage_reasons` 등을 반환한다. 주장 결함은 `scope_expansion`, `contradiction`, `unsupported_inference`, `missing_evidence`로 구분한다.
 
 ## 입력 범위와 교정 제한
 
-현재 요청은 최대 4,000자로 전달하지만, `candidate_final`은 현재 코드에서 잘라내지 않고 전문을 전달한다. `conversation_context`는 이전 사용자·어시스턴트 메시지에서 `role`과 `content`만 추출하며 과거 tool/system 메시지, 메인모델의 thinking 및 tool_calls는 제외한다. 별도의 `verified_prior_conversation`/`user_evidence` 필드를 만들지 않는다. 대화 이력의 기본 길이는 설정의 `SESSION_HISTORY_MESSAGES: 10`이다.
+현재 요청은 최대 4,000자로 전달하지만, `candidate_final`은 현재 코드에서 잘라내지 않고 전문을 전달한다. `conversation_context`는 이전 사용자·어시스턴트 메시지에서 `role`과 `content`만 추출하며 과거 tool/system 메시지, 메인모델의 thinking 및 tool_calls는 제외한다. 별도의 `verified_prior_conversation`/`user_evidence` 필드를 만들지 않는다. 대화 이력의 기본 길이는 배포 설정의 `SESSION_HISTORY_MESSAGES: 16`이다.
 
-기본 교정 예산은 수치 2회, 의미·요청 정렬 2회, 근거·작업 결과 5회, 정보 충족도 2회다. 소진되면 실패하며 해당 검사를 끄거나 반려된 초안을 검증된 최종답변으로 공개하지 않는다. 실행 실패 시에는 마지막 반려 초안이 명시적으로 **미검증 진단 출력**으로 나타날 수 있다. 교정한 새 초안은 처음부터 다시 검사한다.
+기본 교정 예산은 수치 2회, 의미·요청 정렬 2회, 근거·작업 결과 5회, 정보 충족도 2회다. 차단 이슈의 교정 예산이 소진되면 실패하며 해당 검사를 끄거나 반려된 초안을 검증된 최종답변으로 공개하지 않는다. 실행 실패 시에는 마지막 반려 초안이 명시적으로 **미검증 진단 출력**으로 나타날 수 있다. 교정한 새 초안은 처음부터 다시 검사한다.
 
 재시도 가능한 통신·형식 오류에는 별도 최대 3회 요청 예산이 있다. 잘못된 형식은 구체적인 검증 위치·유형·오류를 다음 요청에 제공한다. 자동으로 판정을 고치지 않으며, 형식이 맞는 반려 판정을 뒤집으려고 재호출하지 않는다.
 
@@ -36,11 +47,11 @@ Main·Verifier·기억 추출은 현재 UI에서 선택한 동일 llama.cpp GGUF
 
 채팅 감사 DB(`LOG_DB_PATH`)의 기존 `steps` 테이블에 `role=verifier_step`, `status=TRACE` 이벤트를 추가 기록한다. 기존 `ACCEPTED`와 `REJECTED` 단계는 유지한다. 각 TRACE의 `details_json`은 `event`, 실제 선택한 `verifier_model`, `data`를 포함하며 같은 `run_id`와 `round_number`로 연결한다.
 
-- `request`: 검증 단계(`numeric`, `factual` 또는 `quality`), 요청 시도 번호, 모델이 실제 받은 전체 메시지(시스템 프롬프트·근거 JSON 포함), 구조화 응답 스키마, `think`, `tools`.
+- `request`: 검증 단계(`unified`), 요청 시도 번호, 모델이 실제 받은 전체 메시지(시스템 프롬프트·근거 JSON 포함), 구조화 응답 스키마, `think`, `tools`.
 - `raw_response`: 모델이 반환한 원본 텍스트. 형식 오류라도 원문이 남는다.
 - `validated_response`: 스키마에 맞게 검증된 모델 판정 전체. 원본과 별개로 기록한다.
 - `error`: 요청 또는 스키마 검증의 예외 유형·메시지와 재시도 여부. 각 요청 시도마다 기록되며 최종 오류를 정상 승인으로 바꾸지 않는다.
-- `decision`: 마지막 판정의 `ok`, 실제 오류 코드·설명 목록, `review_details`의 원문 기반 판정 요약. 사실 검토가 거절하면 품질 검토 이벤트는 없다.
+- `decision`: 마지막 판정의 `ok`, 실제 오류 코드·설명 목록, `review_details`의 원문 기반 판정 요약. 통합 리뷰에서 다른 기준의 판정을 한 기준의 실패로 생략하지 않는다.
 
 이 기록은 감사 전용이며 메인모델의 메시지나 기억에 다시 삽입하지 않는다. 완전한 입력과 원본 응답에는 사용자 대화·도구 데이터가 포함될 수 있으므로 감사 DB는 개인 데이터로 취급하고 접근 권한·백업을 관리해야 한다. 로깅 실패는 조용히 무시하지 않고 오류로 전파한다. 관측 기능은 검증 기준이나 ACCEPT/REJECT 판정 자체를 변경하지 않는다.
 
@@ -52,7 +63,7 @@ Main·Verifier·기억 추출은 현재 UI에서 선택한 동일 llama.cpp GGUF
 
 유효한 근거 반려를 받으면 메인모델에 문제 주장과 `defect`·`reason`을 전달한다. 같은 성공 근거로 반복 반려되면 원문 재확인, 계산 접근 변경 또는 주장 축소·삭제를 지시하며, 같은 결과 재호출은 새 근거가 아니다. 새로운 LLM 호출 단계는 추가하지 않는다.
 
-Verifier 입력에는 메인모델의 `thinking`을 포함하지 않는다. 현재 사용자 요청, 과거 대화의 보이는 본문, 관찰된 도구 결과, 임시답변은 `MAI_ANSWER_QUALITY_REVIEW=false`에서도 유지한다. 이 설정은 추가 품질 검토 호출만 생략한다.
+Verifier 입력에는 메인모델의 `thinking`을 포함하지 않는다. 현재 사용자 요청, 과거 대화의 보이는 본문, 관찰된 도구 결과, 임시답변은 `MAI_ANSWER_QUALITY_REVIEW=false`에서도 유지한다. 이 설정은 통합 호출에 포함되는 품질 검토 기준만 생략한다.
 
 ## 해석과 검증의 한계
 

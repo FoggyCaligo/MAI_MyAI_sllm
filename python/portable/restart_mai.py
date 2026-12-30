@@ -48,10 +48,10 @@ def process_identity(pid: int) -> str | None:
         return data.rsplit(")", 1)[1].split()[19]
     raise RuntimeError(f"Unsupported OS: {sys.platform}")
 
-def register_server() -> None:
+def register_server(*, lite: bool = False) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     item = {"schema": 1, "pid": os.getpid(), "identity": process_identity(os.getpid()),
-            "root": str(ROOT.resolve())}
+            "root": str(ROOT.resolve()), "lite": lite}
     temp = IDENTITY.with_suffix(f".{os.getpid()}.tmp")
     temp.write_text(json.dumps(item), encoding="utf-8")
     temp.replace(IDENTITY)
@@ -67,14 +67,16 @@ def listening(port: int) -> bool:
         s.settimeout(0.3)
         return s.connect_ex(("127.0.0.1", port)) == 0
 
-def wait_ports(starting: bool, seconds: int) -> None:
+def wait_ports(starting: bool, seconds: int, *, lite: bool = False) -> None:
+    ports = (8000,) if lite else PORTS
+    states = []
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        states = [listening(p) for p in PORTS]
-        if (states[0] and states[1]) if starting else not any(states):
+        states = [listening(p) for p in ports]
+        if all(states[:2]) if starting else not any(states):
             return
         time.sleep(0.5)
-    raise TimeoutError(f"Port readiness failure: {dict(zip(PORTS, states))}")
+    raise TimeoutError(f"Port readiness failure: {dict(zip(ports, states))}")
 
 def launcher_creation_flags(platform: str) -> int:
     """Provide a hidden, usable Windows console to the nested PowerShell launcher."""
@@ -83,7 +85,7 @@ def launcher_creation_flags(platform: str) -> int:
     return 0
 
 
-def wait_for_launcher(process: subprocess.Popen, seconds: int) -> None:
+def wait_for_launcher(process: subprocess.Popen, seconds: int, *, lite: bool = False) -> None:
     """Distinguish a failed launcher from a hung startup."""
     deadline = time.monotonic() + seconds
     states = {}
@@ -94,8 +96,8 @@ def wait_for_launcher(process: subprocess.Popen, seconds: int) -> None:
                 f"MAI launcher exited before startup: pid={process.pid} "
                 f"exit_code={result}; inspect {LAUNCH_LOG}"
             )
-        states = {port: listening(port) for port in PORTS}
-        if states[8000] and states[8080]:
+        states = {port: listening(port) for port in ((8000,) if lite else PORTS)}
+        if states[8000] and (lite or states[8080]):
             return
         time.sleep(0.5)
     raise TimeoutError(
@@ -104,20 +106,34 @@ def wait_for_launcher(process: subprocess.Popen, seconds: int) -> None:
     )
 
 
-def stop_registered_server() -> None:
+def registered_lite() -> bool:
     if not IDENTITY.exists():
-        if any(map(listening, PORTS)):
+        return False
+    item = json.loads(IDENTITY.read_text(encoding="utf-8"))
+    if item.get("schema") != 1 or item.get("root") != str(ROOT.resolve()):
+        raise RuntimeError("Invalid server process registration")
+    lite = item.get("lite", False)
+    if not isinstance(lite, bool):
+        raise RuntimeError("Invalid registered lite mode")
+    return lite
+
+
+def stop_registered_server(*, lite_if_unregistered: bool = False) -> None:
+    if not IDENTITY.exists():
+        if any(map(listening, (8000,) if lite_if_unregistered else PORTS)):
             raise RuntimeError("MAI running without process registration; manually restart once before automatic restart")
         return
     item = json.loads(IDENTITY.read_text(encoding="utf-8"))
     if item.get("schema") != 1 or item.get("root") != str(ROOT.resolve()):
         raise RuntimeError("Invalid server process registration")
+    lite = registered_lite()
+    ports = (8000,) if lite else PORTS
     pid = item.get("pid")
     if not isinstance(pid, int) or pid < 1:
         raise RuntimeError("Invalid registered PID")
     identity = process_identity(pid)
     if identity is None:
-        if any(map(listening, PORTS)):
+        if any(map(listening, ports)):
             raise RuntimeError("Stale process registration with occupied ports")
         IDENTITY.unlink()
         return
@@ -127,7 +143,7 @@ def stop_registered_server() -> None:
         # The API has already exited. Do not repeatedly signal its PID, and
         # never kill unknown port owners. Once all ports are free the stale
         # registration can be safely cleared without touching a process.
-        occupied = [port for port in PORTS if listening(port)]
+        occupied = [port for port in ports if listening(port)]
         if occupied:
             raise RuntimeError(
                 f"MAI API port 8000 is down but companion ports remain occupied: {occupied}; "
@@ -137,14 +153,14 @@ def stop_registered_server() -> None:
         return
     # Never kill a process tree: the detached coordinator must survive.
     os.kill(pid, signal.SIGTERM)
-    wait_ports(False, 60)
+    wait_ports(False, 60, lite=lite)
     if IDENTITY.exists():
         current = json.loads(IDENTITY.read_text(encoding="utf-8"))
         if current != item:
             raise RuntimeError("Process registration changed during shutdown")
         IDENTITY.unlink()
 
-def stop() -> None:
+def stop(*, lite: bool = False) -> None:
     """Stop only the registered MAI instance, rejecting concurrent restarts."""
     DATA.mkdir(parents=True, exist_ok=True)
     if PENDING.exists():
@@ -155,7 +171,7 @@ def stop() -> None:
             lock_file.write(str(os.getpid()))
         if PENDING.exists():
             raise RuntimeError(f"MAI restart became pending; refusing concurrent stop: {PENDING}")
-        stop_registered_server()
+        stop_registered_server(lite_if_unregistered=lite)
         print("MAI stopped; startup ports are no longer listening.", flush=True)
     finally:
         LOCK.unlink(missing_ok=True)
@@ -189,7 +205,7 @@ def signal_handoff(request_id: str, *, completed: bool) -> None:
     temporary.replace(target)
 
 
-def preflight_update() -> str:
+def preflight_update() -> str | None:
     """Verify dev can update safely *before* terminating the running service.
 
     Only fetching the remote ref happens here, which leaves the working tree
@@ -207,6 +223,9 @@ def preflight_update() -> str:
         ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", local, remote],
         check=True,
     )
+    # No incoming commit means no working-tree mutation is needed.
+    if local == remote:
+        return None
     # git diff only considers tracked files; include staged and unstaged changes.
     subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet"], check=True)
     subprocess.run(["git", "-C", str(ROOT), "diff", "--cached", "--quiet"], check=True)
@@ -227,7 +246,7 @@ def preflight_update() -> str:
     return remote
 
 
-def coordinate(*, update: bool, request_id: str | None = None) -> None:
+def coordinate(*, update: bool, request_id: str | None = None, lite: bool = False) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
@@ -241,8 +260,13 @@ def coordinate(*, update: bool, request_id: str | None = None) -> None:
         if branch != "dev":
             raise RuntimeError(f"Only dev may be updated by restart (current: {branch!r})")
         target_revision = preflight_update() if update else None
-        print(f"Restart preflight complete target={target_revision or 'no-update'}", flush=True)
-        stop_registered_server()
+        target_status = target_revision or ("already-current" if update else "no-update")
+        print(f"Restart preflight complete target={target_status}", flush=True)
+        lite = lite or registered_lite()
+        if lite:
+            stop_registered_server(lite_if_unregistered=True)
+        else:
+            stop_registered_server()
         if target_revision is not None:
             subprocess.run(
                 ["git", "-C", str(ROOT), "merge", "--ff-only", target_revision],
@@ -251,6 +275,8 @@ def coordinate(*, update: bool, request_id: str | None = None) -> None:
         command = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", str(ROOT / "mai.ps1"), "start"] if sys.platform == "win32"
                    else ["bash", str(ROOT / "mai.sh"), "start"])
+        if lite:
+            command.append("-Lite" if sys.platform == "win32" else "--lite")
         print(f"Launching MAI with {command[0]}; launcher_log={LAUNCH_LOG}", flush=True)
         with LAUNCH_LOG.open("ab", buffering=0) as output:
             output.write(b"\n--- New MAI launcher ---\n")
@@ -263,13 +289,17 @@ def coordinate(*, update: bool, request_id: str | None = None) -> None:
                                        stdout=output, stderr=subprocess.STDOUT, close_fds=True,
                                        creationflags=flags, start_new_session=sys.platform != "win32")
         print(f"New MAI launcher pid={process.pid}", flush=True)
-        wait_for_launcher(process, 150)
+        if lite:
+            wait_for_launcher(process, 150, lite=True)
+        else:
+            wait_for_launcher(process, 150)
         print("MAI startup ports ready (not an application health check)", flush=True)
     finally:
         LOCK.unlink(missing_ok=True)
         PENDING.unlink(missing_ok=True)
 
-def detach(*, update: bool, await_handoff: bool = False) -> dict[str, object]:
+def detach(*, update: bool, await_handoff: bool = False,
+           environ: dict[str, str] | None = None, lite: bool = False) -> dict[str, object]:
     DATA.mkdir(parents=True, exist_ok=True)
     request_id = str(uuid.uuid4()) if await_handoff else None
     fd = os.open(PENDING, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -279,10 +309,10 @@ def detach(*, update: bool, await_handoff: bool = False) -> dict[str, object]:
         with LOG.open("ab", buffering=0) as output:
             output.write(b"\n--- Restart requested ---\n")
             flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS) if sys.platform == "win32" else 0
-            process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--coordinate", "--update" if update else "--no-update", *(["--request-id", request_id] if request_id else [])],
+            process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--coordinate", "--update" if update else "--no-update", *(["--request-id", request_id] if request_id else []), *(["--lite"] if lite else [])],
                                        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=output,
                                        stderr=subprocess.STDOUT, close_fds=True, creationflags=flags,
-                                       start_new_session=sys.platform != "win32")
+                                       start_new_session=sys.platform != "win32", env=environ)
     except BaseException:
         PENDING.unlink(missing_ok=True)
         raise
@@ -298,15 +328,16 @@ if __name__ == "__main__":
     options.add_argument("--update", action="store_true")
     options.add_argument("--no-update", action="store_true")
     parser.add_argument("--request-id", type=str, default=None)
+    parser.add_argument("--lite", action="store_true")
     args = parser.parse_args()
     if args.stop:
         if args.update or args.no_update or args.request_id is not None:
             parser.error("--stop does not accept restart options")
-        stop()
+        stop(lite=args.lite)
     else:
         if args.update == args.no_update:
             parser.error("restart requires exactly one of --update or --no-update")
         if args.detach:
-            print(json.dumps(detach(update=args.update)))
+            print(json.dumps(detach(update=args.update, lite=args.lite)))
         else:
-            coordinate(update=args.update, request_id=args.request_id)
+            coordinate(update=args.update, request_id=args.request_id, lite=args.lite)

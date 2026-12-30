@@ -14,8 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
 
-from dotenv import load_dotenv
-from .settings import load_settings
+from .settings import load_runtime_settings
 from fastapi import FastAPI, File, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -36,8 +35,7 @@ from .voice import MAX_RECORDING_BYTES, MAX_RECORDING_SECONDS, VoiceService
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
-load_settings(Path(__file__).resolve().parents[2] / "settings.yaml")
+load_runtime_settings(Path(__file__).resolve().parents[2])
 
 _STATIC_DIR = Path(__file__).with_name("static")
 _runtime: MAIRuntime | None = None
@@ -430,10 +428,18 @@ async def voice_config(authorization: str | None = Header(default=None)) -> dict
     provider = os.environ.get("VOICE_STT_PROVIDER", "web_speech")
     if provider not in {"local", "web_speech"}:
         raise ValueError("VOICE_STT_PROVIDER must be local or web_speech")
-    voice = _voice() if provider == "local" else None
+    voice = _voice()
+    profile_count = voice.profile_count(principal.db_id)
     config = {
         "stt_provider": provider,
-        "silence_seconds": voice.silence_seconds if voice else float(os.environ.get("VOICE_SILENCE_SECONDS", "5")),
+        "silence_seconds": voice.silence_seconds,
+        # Applies only when the browser selects local STT, including Web Speech startup fallback.
+        "local_voice_profile": {
+            "enrolled": profile_count > 0,
+            "count": profile_count,
+            "max_profiles": voice.max_profiles,
+            "enrollment_min_speech_seconds": voice.enrollment_min_speech_seconds,
+        },
         # Web Speech startup may fail in-browser; local capture needs these
         # exact server limits even if the preferred provider is Web Speech.
         "max_recording_seconds": MAX_RECORDING_SECONDS,
@@ -458,6 +464,38 @@ async def voice_activity(
     return {"speech_start_seconds": start, "speech_end_seconds": end}
 
 
+@app.post("/voice/speaker-activity")
+async def voice_speaker_activity(
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    _, principal = _principal_from_authorization(authorization)
+    if principal.role is not AccessRole.OWNER:
+        raise HTTPException(403, "voice input is restricted to the owner")
+    recording = await file.read(2 * 1024 * 1024 + 1)
+    if len(recording) > 2 * 1024 * 1024:
+        raise HTTPException(413, "voice activity window exceeds 2 MB")
+    from starlette.concurrency import run_in_threadpool
+    return await run_in_threadpool(_voice().speaker_activity, principal.db_id, recording)
+
+
+@app.post("/voice/enroll")
+async def voice_enroll(
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    _, principal = _principal_from_authorization(authorization)
+    if principal.role is not AccessRole.OWNER:
+        raise HTTPException(403, "voice input is restricted to the owner")
+    recording = await file.read(MAX_RECORDING_BYTES + 1)
+    if len(recording) > MAX_RECORDING_BYTES:
+        raise HTTPException(413, "voice recording exceeds 20 MB")
+    from starlette.concurrency import run_in_threadpool
+    voice = _voice()
+    count = await run_in_threadpool(voice.enroll, principal.db_id, recording)
+    return {"enrolled": True, "count": count, "max_profiles": voice.max_profiles}
+
+
 @app.post("/voice/transcribe")
 async def voice_transcribe(
     file: UploadFile = File(...),
@@ -470,7 +508,7 @@ async def voice_transcribe(
     if len(recording) > MAX_RECORDING_BYTES:
         raise HTTPException(413, "voice recording exceeds 20 MB")
     from starlette.concurrency import run_in_threadpool
-    return {"text": await run_in_threadpool(_voice().transcribe, recording)}
+    return {"text": await run_in_threadpool(_voice().transcribe_verified, principal.db_id, recording)}
 
 
 @app.get("/models")

@@ -1,13 +1,16 @@
 """Optional cloud API adapters for MAI's provider-neutral agent loop.
 
 Secrets are read only from environment/.env, never from settings.yaml.
-No provider fallback. Tool calls are normalized to the existing MAI contract.
+No cross-provider fallback. Tool calls are normalized to the existing MAI contract.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import os
+import time
 from typing import Any
 
 import httpx
@@ -23,17 +26,96 @@ PROVIDER_ENDPOINTS = {
 }
 
 
+# OpenRouter 목록은 서버 메모리에만 보관한다. 인증키가 변경되면 이전 목록은 사용하지 않는다.
+_OPENROUTER_CATALOG_TTL = 300.0
+_OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
+_openrouter_catalog_key: str | None = None
+_openrouter_catalog_ids: tuple[str, ...] = ()
+_openrouter_catalog_expires = 0.0
+_openrouter_catalog_lock = asyncio.Lock()
+
+
+def _configured_ids(provider: str) -> tuple[str, ...]:
+    value = os.environ.get(f"MAI_{provider.upper()}_MODELS", "")
+    return tuple(model.strip() for model in value.split(",") if model.strip())
+
+
+async def refresh_configured_models() -> tuple[str, ...]:
+    """명시적으로 *를 허용한 OpenRouter 계정의 현재 채팅 모델 목록을 갱신한다."""
+    global _openrouter_catalog_key, _openrouter_catalog_ids, _openrouter_catalog_expires
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not key or "*" not in _configured_ids("openrouter"):
+        return configured_models()
+    async with _openrouter_catalog_lock:
+        if _openrouter_catalog_key == key and time.monotonic() < _openrouter_catalog_expires:
+            return configured_models()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(
+                    _OPENROUTER_CATALOG_URL,
+                    params={"output_modalities": "text", "endpoints": "/api/v1/chat/completions"},
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise ModelRequestError(f"OpenRouter model catalog HTTP {exc.response.status_code}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ModelRequestError(f"OpenRouter model catalog request failed: {type(exc).__name__}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ModelProtocolError("OpenRouter model catalog is missing data")
+        ids: list[str] = []
+        for entry in payload["data"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+                raise ModelProtocolError("OpenRouter model catalog entry is missing id")
+            ids.append(entry["id"])
+        _openrouter_catalog_key = key
+        _openrouter_catalog_ids = tuple(dict.fromkeys(ids))
+        _openrouter_catalog_expires = time.monotonic() + _OPENROUTER_CATALOG_TTL
+    return configured_models()
+
+
 def configured_models() -> tuple[str, ...]:
-    """Explicit allowlist; an API key alone never enables paid API requests."""
+    """명시적 허용 목록 또는 OpenRouter에서 실제 조회한 모델 ID를 반환한다."""
     models: list[str] = []
     for provider, (_, key_name) in PROVIDER_ENDPOINTS.items():
-        if not os.environ.get(key_name):
+        key = os.environ.get(key_name, "").strip()
+        if not key:
             continue
-        value = os.environ.get(f"MAI_{provider.upper()}_MODELS", "")
-        for model in value.split(","):
-            if model.strip():
-                models.append(f"{provider}:{model.strip()}")
-    return tuple(models)
+        for model in _configured_ids(provider):
+            if provider == "openrouter" and model == "*":
+                if _openrouter_catalog_key == key:
+                    models.extend(f"{provider}:{name}" for name in _openrouter_catalog_ids)
+            else:
+                models.append(f"{provider}:{model}")
+    return tuple(dict.fromkeys(models))
+
+def _openrouter_private_routing(model: str) -> dict[str, Any] | None:
+    """Apply a configured inference-host allowlist to an exact model namespace."""
+    raw = os.environ.get("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST", "{}")
+    try:
+        policy = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("Invalid OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST JSON") from exc
+    if not isinstance(policy, dict) or any(
+        not isinstance(namespace, str) or not namespace or namespace != namespace.strip()
+        or "/" in namespace or namespace != namespace.lower()
+        or not isinstance(providers, list) or not providers
+        or any(not isinstance(provider, str) or not provider
+               or provider != provider.strip() or any(ch.isspace() for ch in provider)
+               for provider in providers)
+        for namespace, providers in policy.items()
+    ):
+        raise ValueError("OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST must map model namespaces to nonempty provider slug lists")
+    namespace, separator, _ = model.partition("/")
+    if not separator or namespace.lower() not in policy:
+        return None
+    return {
+        "only": list(policy[namespace.lower()]),
+        "data_collection": "deny",
+        "zdr": True,
+        "allow_fallbacks": False,
+    }
 
 
 class CloudAPIAdapter:
@@ -59,11 +141,38 @@ class CloudAPIAdapter:
         else:
             payload = self._openai_payload(request)
             headers = {"Authorization": f"Bearer {secret}"}
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(self.config.request_timeout_seconds)) as client:
-                response = await client.post(endpoint, json=payload, headers=headers)
+        tier = os.getenv("OPENROUTER_SERVICE_TIER", "default").strip().lower() if self.provider == "openrouter" else "default"
+        if tier not in {"default", "flex", "priority"}:
+            raise ValueError("Invalid OPENROUTER_SERVICE_TIER")
+        fallback = os.getenv("OPENROUTER_FLEX_FALLBACK", "true").lower() == "true"
+        logger = logging.getLogger(__name__)
+        async def send(active_tier):
+            body = dict(payload)
+            timeout = self.config.request_timeout_seconds
+            if self.provider == "openrouter":
+                body["service_tier"] = active_tier
+                if active_tier == "flex":
+                    timeout = float(os.getenv("OPENROUTER_FLEX_TIMEOUT", "120"))
+            started = time.monotonic()
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
+                response = await client.post(endpoint, json=body, headers=headers)
                 response.raise_for_status()
-                data = response.json()
+                result = response.json()
+            if self.provider == "openrouter" and isinstance(result, dict):
+                usage = result.get("usage") or {}
+                logger.info("OpenRouter requested_tier=%s actual_tier=%s provider=%s elapsed_seconds=%.3f cost=%s",
+                            active_tier, result.get("service_tier", "unknown"), result.get("provider", "unknown"),
+                            time.monotonic() - started, usage.get("cost"))
+            return result
+        try:
+            try:
+                data = await send(tier)
+            except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+                retryable = isinstance(exc, httpx.TimeoutException) or exc.response.status_code in {429, 502, 503, 504}
+                if tier != "flex" or not fallback or not retryable:
+                    raise
+                logger.warning("OpenRouter flex failed; retrying once with default tier")
+                data = await send("default")
         except httpx.TimeoutException as exc:
             raise ModelChatTimeoutError(f"{self.provider} chat request timed out") from exc
         except httpx.HTTPStatusError as exc:
@@ -85,6 +194,10 @@ class CloudAPIAdapter:
             ),
             "stream": False,
         }
+        if self.provider == "openrouter":
+            routing = _openrouter_private_routing(self.config.model)
+            if routing is not None:
+                payload["provider"] = routing
         if request.tools:
             payload["tools"] = [dict(tool) for tool in request.tools]
         if self.config.max_output_tokens is not None:

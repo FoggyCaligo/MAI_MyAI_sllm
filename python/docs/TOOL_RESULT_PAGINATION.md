@@ -44,6 +44,20 @@
 
 도구 자체가 잘라낸 결과와 원문 저장소의 페이지네이션은 다르다. 저장된 결과 전체를 읽어도 원래 도구가 탐색하지 않은 항목까지 얻는 것은 아니다. 제한된 관측으로 전체 수·완전한 부재를 단정하지 않는다.
 
+## 웹 검색 제공자 선택
+
+`web_search`의 `provider`는 기본값 `auto`이며, Bing → 네이버 → DDGS 순으로 제공자 실패 시에만 이동한다. 각 시도 결과는 `provider_attempts`에 기록하여 이후 모델 문맥에도 남긴다. `provider=bing`, `provider=naver`, `provider=google`, `provider=ddgs`로 직접 선택하면 다른 브라우저 제공자로 자동 전환하지 않는다. 기존 DDGS의 구조적 타임아웃에 대한 Google 백엔드 1회 재시도는 유지한다.
+
+Bing과 네이버는 기존 격리된 Playwright Chromium에서 공개 검색 결과 페이지를 조회한다. 표시된 제목과 URL 및 관측 가능한 스니펫만 수집하며, Bing의 관측된 a1 리디렉션 형식은 엄격하게 디코딩하여 목적지 URL을 제공한다. 네이버는 검색 카드의 제목·본문 구조를 이용하며, 고정되지 않은 임의 클래스 이름이나 검색어의 의미를 기준으로 제공자를 선택하지 않는다. 숨겨진 결과, 차단 페이지, 타임아웃, 인식할 수 없는 응답은 정상 0건이 아니다. 검색 공급자가 공개 UI의 구조를 바꾸면 수정이 필요할 수 있다.
+
+`MAI_PYTHON_ENABLE_CHROMIUM_SEARCH=0`이면 자동 모드는 기존 DDGS만 사용한다. 명시적으로 브라우저 제공자를 선택한 경우 비활성화 오류를 표시한다.
+
+## 웹 검색 지역과 제공자 오류 진단
+
+DDGS의 기본 검색 지역은 `wt-wt`(전 세계)이다. 필요한 경우 `.env`의 `MAI_WEB_SEARCH_REGION`으로 변경할 수 있으며 기존 Google 백엔드 재시도에도 동일한 지역을 적용한다. 이 설정은 검색 결과의 언어나 검색 정확도를 보장하지 않는다. Chromium Bing 및 명시적 Google 검색은 기존 한국어 표시 언어 설정을 사용하며, 네이버는 자체 검색 페이지로 조회한다.
+
+Chromium이 Google의 차단 확인 경로나 HTTP 403/429를 반환하면 결과 요소 타임아웃을 기다리지 않고 제공자 차단으로 기록한다. 자동화 확인을 우회하지 않는다. 기존 DDGS 경로가 실패하면 `WebSearchError`의 원래 예외 타입과 원인 체인을 보존하며, `details.status=provider_error`, `failure_kind`, `chromium_error`, `region`으로 진단한다. 모호한 DDGS 예외는 구분 불가능한 제공자 실패로 남긴다. 실제 응답 목록이 비어 있지 않은데 사용할 URL이 하나도 없는 경우는 정상 0건이 아니라 응답 계약 위반이다.
+
 ## 웹 검색의 정상적인 0건 결과
 
 DDGS가 정상적으로 빈 결과 목록을 반환했을 때 `web_search`는 `results=[]`, `status=no_results`, `search_scope=requested_query`, `message=이 검색어로 확인된 결과가 없습니다.`를 반환한다. 이것은 **검색 성공 + 해당 검색어 기준 결과 0건**이며 도구 실행은 `ok=true`이다. `suggested_next_action={type: reformulate_query, guidance: ..., mandatory: false}`를 함께 전달하여 다른 검색어·동의어·언어·검색 범위를 시도할 수 있음을 안내하지만 **재검색을 강제하지는 않는다**. `status=no_results`를 전역적인 정보 부재로 해석해서는 안 된다. 검색 제공자의 네트워크 실패·타임아웃·요청 제한 또는 구분 불가능한 예외는 `WebSearchError`와 도구 실행 `ok=false`를 유지한다. 원문 결과뿐 아니라 이후 모델 문맥에 남는 축약 결과에도 이 상태와 안내를 보존한다.
@@ -64,7 +78,7 @@ DDGS는 정상적인 0건뿐 아니라 백엔드 실패 시에도 일반 `DDGSEx
 
 ## web_fetch HTTP 클라이언트 식별
 
-`web_fetch`는 `User-Agent: MAI/0.1 (https://github.com/FoggyCaligo/MAI_MyAI_sllm) httpx`를 보낸다. 이 값은 **프로그램 이름·버전·공개 프로젝트 주소**만 포함하며 사용자 이름, 전화번호, 전자우편 주소 등 개인 연락처는 포함하지 않는다. 2026-11-09 사용자 환경에서 동일한 User-Agent를 가진 Portable Python `httpx` 요청이 Wikipedia의 HTTP 200 응답을 받은 반면, 기본 `httpx` 식별 요청은 HTTP 403이었다. 이것이 모든 외부 사이트의 접근을 보장하는 것은 아니다.
+`web_fetch`는 최초 요청과 검증된 리디렉션의 각 후속 HTTP 요청에서 `User-Agent: MAI/0.1 (https://github.com/FoggyCaligo/MAI_MyAI_sllm) httpx`를 보낸다. 검색 제공자 선택과 독립적으로 동일한 식별자를 유지하며, Chromium 검색의 브라우저 식별자를 변조하거나 차단을 우회하는 용도로 사용하지 않는다. 이 값은 **프로그램 이름·버전·공개 프로젝트 주소**만 포함하며 사용자 이름, 전화번호, 전자우편 주소 등 개인 연락처는 포함하지 않는다. 2026-11-09 사용자 환경에서 동일한 User-Agent를 가진 Portable Python `httpx` 요청이 Wikipedia의 HTTP 200 응답을 받은 반면, 기본 `httpx` 식별 요청은 HTTP 403이었다. 이것이 모든 외부 사이트의 접근을 보장하는 것은 아니다.
 
 공개 프로젝트 URL은 저장소 소유자를 찾아볼 수 있는 연결점이다. User-Agent는 요청자를 인증하는 정보가 아니므로 **이 문자열만으로 저장소 소유자가 직접 요청했다고 판단할 수 없고**, 제3자가 해당 소스를 사용하거나 User-Agent를 복제할 수 있다. 외부 서버는 자신의 접속 로그에 IP 주소 등 별도 정보를 기록할 수 있다. 배포용 코드에 개인 식별·연락 정보를 넣지 않는다.
 

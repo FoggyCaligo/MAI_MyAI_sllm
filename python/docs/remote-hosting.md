@@ -18,6 +18,8 @@ REMOTE_HOSTING_PROVIDER: tailscale   # tailscale | cloudflare | none
 
 소스 구조: `mai/hosting/manager.py`는 제공자를 선택하고 `mai/hosting/tailscale.py`, `mai/hosting/cloudflare.py`가 서비스별 실행을 담당한다. `mai/app/server.py`는 이 어댑터를 시작·종료한다. 향후 제공자를 추가하려면 `mai/hosting/`에 구현과 선택 분기를 추가하면 된다.
 
+일반 모드와 Lite 모드는 동일한 웹·로그인·Tailscale/Cloudflare 공개 기능을 사용한다. Lite는 외부 접속을 위해 로컬 LLM 포트가 필요하지 않다.
+
 MAI 로컬 웹 주소는 기본 `http://127.0.0.1:8000`이다. 기본값이 `tailscale`이어도 Tailscale이 설치되지 않았거나 로그인·Funnel 권한이 없으면 외부 공개가 성립하지 않는다. 현재 코드는 시작 실패를 로그에 남기고 MAI 로컬 서버를 유지한다. **접속 가능 여부는 반드시 실제 외부 장치에서 검증**한다.
 
 기존 `.env` 및 프로세스 환경변수에 `REMOTE_HOSTING_PROVIDER`가 있으면 `settings.yaml`보다 우선한다. 오래된 `TAILSCALE_FUNNEL` 항목은 더 이상 사용하지 않는다. 기존 개인 `.env`에서 해당 줄을 직접 삭제해도 된다.

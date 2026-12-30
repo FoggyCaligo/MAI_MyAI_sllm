@@ -18,6 +18,10 @@
   let historyEpoch = 0;
   let resettingConversation = false;
   let renderedHistorySignature = null;
+  const readTimeoutMs = 10000;
+  const pendingReads = new Set();
+  let recoveryReadController = null;
+  let retryRecoveryOnRelease = false;
 
   // MAI currently exposes one continuing conversation per account. Keeping the
   // session id stable lets PC and phone restore the same server-side history.
@@ -28,6 +32,41 @@
   function headersWithAuth(extra = {}) {
     if (typeof authHeaders === 'function') return authHeaders(extra);
     return extra;
+  }
+
+  // 상태 조회만 중단한다. 서버에서 실행 중인 채팅 작업은 취소하지 않는다.
+  async function readSnapshot(url, signal) {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    signal?.addEventListener('abort', abort, {once: true});
+    pendingReads.add(controller);
+    const timeout = setTimeout(abort, readTimeoutMs);
+    try {
+      const response = await nativeFetch(url, {
+        headers: headersWithAuth(), cache: 'no-store', signal: controller.signal,
+      });
+      const data = response.ok ? await response.json() : null;
+      return {response, data};
+    } finally {
+      clearTimeout(timeout);
+      pendingReads.delete(controller);
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+
+  function setSyncStatus(message = '') {
+    const status = document.getElementById('chat-sync-status');
+    if (!status) return;
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  function reportSyncFailure(message, error) {
+    console.warn(message, error);
+    if (document.visibilityState !== 'hidden' && state?.token) {
+      setSyncStatus(message + ' · retrying');
+    }
   }
 
   function jsonResponse(payload, status = 200) {
@@ -121,6 +160,7 @@
       if (typeof renderToolLog === 'function') {
         renderToolLog(pending.wrap, result.tools || [], result.model_rounds || 0, result.model || 'unknown');
       }
+      scrollToAnswerStart(pending);
       localStorage.removeItem(storageKey);
       return true;
     } catch (_) {
@@ -130,8 +170,10 @@
   }
   window.maiSettlePreviousPresentation = settlePreviousPresentation;
 
-  function renderLiveToolProgress(tools) {
-    if (!liveProgressWrap || !Array.isArray(tools) || !tools.length) return;
+  function renderLiveToolProgress(tools, activeTool) {
+    if (!liveProgressWrap || !Array.isArray(tools)) return;
+    if (activeTool) tools = [...tools, {...activeTool, running: true}];
+    if (!tools.length) return;
 
     let panel = liveProgressWrap.querySelector('[data-live-tool-progress="true"]');
     const existingEntries = panel?.querySelector('.tool-log-entries');
@@ -163,8 +205,13 @@
       const name = document.createElement('span');
       name.textContent = tool.name;
       const status = document.createElement('span');
-      status.textContent = tool.ok ? 'ok' : (tool.error_type || 'failed');
-      if (!tool.ok) status.className = 'tool-failed';
+      if (tool.running) {
+        const seconds = Math.max(0, Math.floor(Date.now() / 1000 - tool.started_at));
+        status.textContent = 'running (' + seconds + 's)';
+      } else {
+        status.textContent = tool.ok ? 'ok' : (tool.error_type || 'failed');
+        if (!tool.ok) status.className = 'tool-failed';
+      }
       head.append(name, status);
 
       const args = document.createElement('div');
@@ -213,6 +260,7 @@
     sessionStorage.removeItem('MAI:auth-token');
     if (typeof state === 'object' && state) state.token = null;
     renderedHistorySignature = null;
+    setSyncStatus();
     if (typeof showLogin === 'function') {
       showLogin('Session expired or signed in elsewhere. Please sign in again.');
     }
@@ -242,6 +290,8 @@
     const signature = JSON.stringify([state?.userId || null, normalized]);
     if (signature === renderedHistorySignature) return;
 
+    const previousScroll = captureChatScroll();
+    const renderedRows = [];
     if (typeof releaseImageObjectUrls === 'function') releaseImageObjectUrls();
     host.replaceChildren();
     if (!normalized.length) {
@@ -256,11 +306,15 @@
       host.appendChild(empty);
     } else {
       normalized.forEach(message => {
-        if (message?.role === 'user') addMessage('user', String(message.content || ''), Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : [],message?.created_at);
+        if (message?.role === 'user') {
+          const rendered = addMessage('user', String(message.content || ''), Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : [], message?.created_at, false);
+          renderedRows.push({...rendered, role: 'user'});
+        }
         if (message?.role === 'assistant') {
           const metadata = message?.metadata;
           const isError = metadata?.kind === 'error';
-          const rendered = addMessage('mai', isError ? '' : String(message.content || ''), [], message?.created_at);
+          const rendered = addMessage('mai', isError ? '' : String(message.content || ''), [], message?.created_at, false);
+          renderedRows.push({...rendered, role: 'mai'});
           if (isError) {
             rendered.bubble.classList.add('error');
             const prefix = metadata.error_type ? `${metadata.error_type}: ` : '';
@@ -282,29 +336,28 @@
       });
     }
     renderedHistorySignature = signature;
-    if (typeof scrollToBottom === 'function') scrollToBottom('auto', true);
+    restoreHistoryScroll(previousScroll, renderedRows);
   }
 
-  async function syncPersistentHistory() {
+  async function syncPersistentHistory(signal) {
     if (historySyncing || resettingConversation || currentSubmissionJobId || hasForegroundChat() || !state?.token) return;
     historySyncing = true;
     const epoch = historyEpoch;
+    const token = state.token;
     try {
-      const response = await nativeFetch(`/session/${encodeURIComponent(state.sessionId || 'default')}`, {
-        headers: headersWithAuth(),
-        cache: 'no-store',
-      });
+      const {response, data} = await readSnapshot(`/session/${encodeURIComponent(state.sessionId || 'default')}`, signal);
+      if (token !== state.token || signal?.aborted) return;
       if (response.status === 401) {
         showExpiredLogin();
         return;
       }
-      if (!response.ok) return;
-      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(`Chat history HTTP ${response.status}`);
+      if (!Array.isArray(data?.messages)) throw new Error('Invalid chat history response');
       // The history request might have started before the user submitted
       // text/voice. Never replace a foreground loading row with stale history.
       if (epoch !== historyEpoch || resettingConversation ||
           currentSubmissionJobId || hasForegroundChat()) return;
-      renderPersistentHistory(Array.isArray(data.messages) ? data.messages : []);
+      renderPersistentHistory(data.messages);
     } finally {
       historySyncing = false;
     }
@@ -325,13 +378,11 @@
 
   async function pollJob(jobId) {
     while (true) {
-      let res;
+      let res, data;
       try {
-        res = await nativeFetch(`/chat/jobs/${encodeURIComponent(jobId)}`, {
-          headers: headersWithAuth(),
-          cache: 'no-store',
-        });
-      } catch (_) {
+        ({response: res, data} = await readSnapshot(`/chat/jobs/${encodeURIComponent(jobId)}`));
+      } catch (error) {
+        reportSyncFailure('Chat status connection failed', error);
         // The detached server job keeps running across a temporary browser,
         // mobile-network, or Funnel disconnect. Keep the same job id and
         // resume polling instead of turning one failed status request into a
@@ -340,6 +391,7 @@
         continue;
       }
 
+      setSyncStatus();
       if (res.status === 401) return res;
       if (res.status === 404) {
         localStorage.removeItem(storageKey);
@@ -347,7 +399,6 @@
       }
       if (!res.ok) return res;
 
-      const data = await res.json();
       // A cancelled job's slow polling response must not overwrite the newer
       // prompt's thinking/tool log or clear the newer job from localStorage.
       if (currentSubmissionJobId && currentSubmissionJobId !== jobId) {
@@ -355,7 +406,7 @@
       }
       if (data.status === 'pending' || data.status === 'running' || data.status === 'cancelling') {
         renderLiveThinking(data.thinking, data.verification_rejections);
-        renderLiveToolProgress(Array.isArray(data.tools) ? data.tools : []);
+        renderLiveToolProgress(Array.isArray(data.tools) ? data.tools : [], data.active_tool);
       }
       if (data.status === 'completed') {
         localStorage.removeItem(storageKey);
@@ -450,91 +501,64 @@
     return nativeFetch(input, init);
   };
 
-  async function discoverActiveJob() {
-    const response = await nativeFetch('/chat/jobs/active', {
-      headers: headersWithAuth(),
-      cache: 'no-store',
-    });
+  async function discoverActiveJobs(signal) {
+    const token = state.token;
+    const {response, data} = await readSnapshot('/chat/jobs/active', signal);
+    if (token !== state.token || signal?.aborted) return null;
     if (response.status === 401) {
       showExpiredLogin();
       return null;
     }
-    if (!response.ok) return null;
-    const data = await response.json().catch(() => ({}));
-    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-    return jobs.length ? jobs[0] : null;
-  }
-
-  async function resolveRecoveryJobId(saved) {
-    if (saved?.job_id) {
-      try {
-        const response = await nativeFetch(`/chat/jobs/${encodeURIComponent(saved.job_id)}`, {
-          headers: headersWithAuth(),
-          cache: 'no-store',
-        });
-        if (response.status === 401) {
-          showExpiredLogin();
-          return null;
-        }
-        if (response.ok) {
-          const snapshot = await response.json().catch(() => ({}));
-          // The session-history refresh already renders completed replies.
-          // Never reconstruct a loading bubble for a terminal job.
-          if (['completed', 'failed', 'cancelled'].includes(snapshot.status)) {
-            localStorage.removeItem(storageKey);
-            return null;
-          }
-        }
-        if (response.status !== 404) return saved.job_id;
-        localStorage.removeItem(storageKey);
-      } catch (_) {
-        return saved.job_id;
-      }
-    }
-
-    const active = await discoverActiveJob();
-    if (!active?.job_id) return null;
-    localStorage.setItem(storageKey, JSON.stringify({job_id: active.job_id, created_at: Date.now()}));
-    return active.job_id;
+    if (!response.ok) throw new Error(`Active jobs HTTP ${response.status}`);
+    if (!Array.isArray(data?.jobs)) throw new Error('Invalid active jobs response');
+    return data.jobs;
   }
 
   async function recoverPendingJob() {
-    if (recovering || resettingConversation || currentSubmissionJobId || hasForegroundChat()) return;
+    if (document.visibilityState === 'hidden' || !state?.token || !state.userId ||
+        recovering || resettingConversation || currentSubmissionJobId || hasForegroundChat()) return;
 
     recovering = true;
+    const readController = new AbortController();
+    recoveryReadController = readController;
+    const recoveryToken = state.token;
     const recoveryEpoch = historyEpoch;
     const recoverySubmissionEpoch = foregroundSubmissionEpoch;
     const foregroundStarted = () => (
-      resettingConversation || recoveryEpoch !== historyEpoch ||
+      resettingConversation || recoveryToken !== state.token || recoveryEpoch !== historyEpoch ||
       recoverySubmissionEpoch !== foregroundSubmissionEpoch || hasForegroundChat()
     );
     let pending = null;
     let createdRecoveryPending = false;
     let recoveredJobId = null;
     try {
-      if (!state?.token) return;
-      const auth = await nativeFetch('/me', {headers: headersWithAuth(), cache: 'no-store'});
-      if (auth.status === 401) {
-        showExpiredLogin();
-        return;
-      }
-      if (!auth.ok || foregroundStarted()) return;
-
-      await syncPersistentHistory();
-      if (foregroundStarted()) return;
+      // /session 및 /chat/jobs/active가 이미 인증을 검증한다.
+      // 네트워크 왕복을 직렬화하지 않고 각각 응답하는 즉시 처리한다.
+      const [history, active] = await Promise.allSettled([
+        syncPersistentHistory(readController.signal),
+        discoverActiveJobs(readController.signal),
+      ]);
+      if (recoveryReadController === readController) recoveryReadController = null;
+      if (readController.signal.aborted || foregroundStarted()) return;
+      if (history.status === 'rejected') reportSyncFailure('Chat history connection failed', history.reason);
+      if (active.status === 'rejected') throw active.reason;
+      if (history.status === 'fulfilled') setSyncStatus();
+      if (!active.value) return;
 
       let saved = null;
       const raw = localStorage.getItem(storageKey);
       if (raw) {
-        try {
-          saved = JSON.parse(raw);
-        } catch (_) {
-          localStorage.removeItem(storageKey);
-        }
+        try { saved = JSON.parse(raw); }
+        catch (_) { localStorage.removeItem(storageKey); }
       }
-
-      recoveredJobId = await resolveRecoveryJobId(saved);
-      if (!recoveredJobId || foregroundStarted() || currentSubmissionJobId) return;
+      const job = active.value.find(item => item.job_id === saved?.job_id) || active.value[0];
+      if (!job?.job_id) {
+        localStorage.removeItem(storageKey);
+        return;
+      }
+      recoveredJobId = job.job_id;
+      localStorage.setItem(storageKey, JSON.stringify({job_id: recoveredJobId, created_at: Date.now()}));
+      if (foregroundStarted() || currentSubmissionJobId) return;
 
       // Reuse the single visible pending MAI row, if one already exists.
       // This is a presentation guard; the normal foreground submit path
@@ -575,8 +599,9 @@
           if (typeof setMessageTime === 'function') setMessageTime(pending);
           if (typeof renderToolLog === 'function') renderToolLog(pending.wrap, data.tools || [], data.model_rounds || 0, data.model || 'unknown');
         } else if (typeof addMessage === 'function') {
-          addMessage('mai', data.answer || '');
+          pending = addMessage('mai', data.answer || '', [], null, false);
         }
+        if (pending) scrollToAnswerStart(pending);
         document.dispatchEvent(new CustomEvent('mai:answer-complete', {detail: {text: data.answer || ''}}));
         renderedHistorySignature = null;
       } else if (pending) {
@@ -588,12 +613,22 @@
           pending.bubble.textContent = `Error: ${prefix}${data.detail || 'Could not recover chat job.'}`;
         }
         if (typeof renderToolLog === 'function') renderToolLog(pending.wrap, data.tools || [], data.model_rounds || 0, data.model || 'unknown');
+        scrollToAnswerStart(pending);
       }
+    } catch (error) {
+      if (!readController.signal.aborted) reportSyncFailure('Chat recovery connection failed', error);
     } finally {
+      if (recoveryReadController === readController) recoveryReadController = null;
       if (recoveredJobId && currentSubmissionJobId === recoveredJobId) setCurrentJob(null);
       recovering = false;
-      if (!foregroundStarted() && !currentSubmissionJobId) void syncPersistentHistory();
-      if (typeof scrollToBottom === 'function') scrollToBottom();
+      // 일반 복귀에는 기록을 한 번만 조회한다. 실제 작업 완료 후에만 다시 동기화한다.
+      if (recoveredJobId && !foregroundStarted() && !currentSubmissionJobId) {
+        void syncPersistentHistory().catch(error => reportSyncFailure('Chat history connection failed', error));
+      }
+      if (retryRecoveryOnRelease) {
+        retryRecoveryOnRelease = false;
+        if (document.visibilityState !== 'hidden') void recoverPendingJob();
+      }
     }
   }
 
@@ -634,9 +669,17 @@
 
   window.addEventListener('pageshow', recoverPendingJob);
   window.addEventListener('focus', recoverPendingJob);
+  document.addEventListener('mai:session-ready', recoverPendingJob);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') recoverPendingJob();
+    if (document.visibilityState === 'hidden') {
+      recoveryReadController?.abort();
+      for (const controller of pendingReads) controller.abort();
+      return;
+    }
+    if (recoveryReadController?.signal.aborted) retryRecoveryOnRelease = true;
+    else void recoverPendingJob();
   });
   setInterval(recoverPendingJob, 3000);
   recoverPendingJob();
 })();
+

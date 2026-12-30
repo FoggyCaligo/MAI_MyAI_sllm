@@ -9,7 +9,7 @@ from ..llm.llamacpp import LlamaCppAdapter
 from ..tools.artifacts import temporary_artifact_scope
 from ..tools.registry import ToolRegistry
 from .guards import GuardConfig
-from .loop import AgentLoop, AgentRunResult, ModelTurnObserver, ToolExecutionObserver, VerificationRejectionObserver, VerificationAuditObserver
+from .loop import AgentLoop, AgentRunResult, ModelTurnObserver, ToolExecutionObserver, ToolStartObserver, VerificationRejectionObserver, VerificationAuditObserver
 from .tool_results import ToolResultStore
 from .verification import FinalGroundingVerifier
 
@@ -58,6 +58,7 @@ class AgentRuntime:
         think: ThinkSetting | None = None,
         options: Mapping[str, Any] | None = None,
         on_tool_execution: ToolExecutionObserver | None = None,
+        on_tool_start: ToolStartObserver | None = None,
         on_model_turn: ModelTurnObserver | None = None,
         on_round_timing: Callable[[int, dict[str, Any]], None] | None = None,
         on_model_timeout_diagnostic: Callable[[int, dict[str, Any]], None] | None = None,
@@ -86,6 +87,7 @@ class AgentRuntime:
                     think=think,
                     options=options,
                     on_tool_execution=on_tool_execution,
+            on_tool_start=on_tool_start,
                     on_model_turn=on_model_turn,
                     on_round_timing=on_round_timing,
                     on_model_timeout_diagnostic=on_model_timeout_diagnostic,
@@ -114,6 +116,7 @@ class AgentRuntime:
         think: ThinkSetting | None = None,
         options: Mapping[str, Any] | None = None,
         on_tool_execution: ToolExecutionObserver | None = None,
+        on_tool_start: ToolStartObserver | None = None,
         on_model_turn: ModelTurnObserver | None = None,
         on_round_timing: Callable[[int, dict[str, Any]], None] | None = None,
         on_model_timeout_diagnostic: Callable[[int, dict[str, Any]], None] | None = None,
@@ -137,6 +140,7 @@ class AgentRuntime:
             think=think,
             options=options,
             on_tool_execution=on_tool_execution,
+            on_tool_start=on_tool_start,
             on_model_turn=on_model_turn,
             on_round_timing=on_round_timing,
             on_model_timeout_diagnostic=on_model_timeout_diagnostic,

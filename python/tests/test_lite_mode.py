@@ -1,0 +1,69 @@
+"""Lite mode must never discover, load or contact the local model server."""
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from mai.app import runtime as mod
+from mai.app.selected_model import SelectedModelStore
+
+CLOUD = "openrouter:provider/model"
+
+def build(monkeypatch, tmp_path, cloud=(CLOUD,), model="local-default", explicit=None):
+    monkeypatch.setattr(mod, "configured_models", lambda: cloud)
+    monkeypatch.delenv("MAI_LITE_MODEL", raising=False)
+    if explicit is not None:
+        monkeypatch.setenv("MAI_LITE_MODEL", explicit)
+    for name in ("DownloadLinkStore", "MemoryGraphRepository",
+                 "SentenceBreakerSegmenter", "SqliteFtsConceptIndex",
+                 "RecallService", "MemoryRuntime"):
+        monkeypatch.setattr(mod, name, Mock())
+    monkeypatch.setattr(mod, "SingleResidentRouter", Mock(side_effect=AssertionError("local router")))
+    return mod.MAIRuntime(model=model, llm_backend="lite",
+                          memory_db_path=tmp_path/"memory.sqlite3",
+                          sentence_breaker_db_path=tmp_path/"break.sqlite3",
+                          upload_root=tmp_path/"uploads")
+
+def test_lite_start_and_model_access_without_local_files(monkeypatch, tmp_path):
+    store = SelectedModelStore(tmp_path/"memory.sqlite3")
+    store.write("last-local")
+    runtime = build(monkeypatch, tmp_path)
+    assert runtime.model == runtime.selected_model == CLOUD
+    assert store.read(configured_default="x") == "last-local"
+    assert runtime._llamacpp_router is None
+    monkeypatch.setattr(mod.httpx, "AsyncClient", Mock(side_effect=AssertionError("local HTTP")))
+    refresh = AsyncMock(return_value=(CLOUD,))
+    monkeypatch.setattr(mod, "refresh_configured_models", refresh)
+    from portable import llamacpp_model_catalog
+    monkeypatch.setattr(llamacpp_model_catalog, "from_settings", Mock(side_effect=AssertionError("GGUF read")))
+    assert asyncio.run(runtime.list_models()) == (CLOUD,)
+    refresh.assert_awaited_once()
+    assert runtime.model_labels() == {CLOUD:CLOUD}
+    assert not runtime.model_supports_projector_vision(CLOUD)
+    assert isinstance(runtime._adapter_for(CLOUD), mod.CloudAPIAdapter)
+    assert isinstance(runtime._fact_extractor_for(CLOUD).adapter, mod.CloudAPIAdapter)
+    with pytest.raises(ValueError):
+        runtime._adapter_for("local-default")
+    with pytest.raises(ValueError):
+        runtime._fact_extractor_for("local-default")
+    with pytest.raises(RuntimeError):
+        asyncio.run(runtime.select_model("local-default"))
+    assert asyncio.run(runtime.select_model(CLOUD)) == CLOUD
+
+def test_lite_requires_explicit_choice_for_multiple_cloud_models(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="MAI_LITE_MODEL"):
+        build(monkeypatch, tmp_path, cloud=(CLOUD,"openrouter:other/model"))
+    with pytest.raises(ValueError, match="configured cloud model"):
+        build(monkeypatch, tmp_path, cloud=())
+
+def test_lite_reuses_saved_cloud_model(monkeypatch, tmp_path):
+    SelectedModelStore(tmp_path/"memory.sqlite3").write(CLOUD)
+    runtime = build(monkeypatch, tmp_path, cloud=(CLOUD,"openrouter:other/model"))
+    assert runtime.model == runtime.selected_model == CLOUD
+
+def test_lite_explicit_configured_model(monkeypatch, tmp_path):
+    runtime = build(monkeypatch, tmp_path, cloud=(CLOUD,"openrouter:other/model"),
+                    explicit="openrouter:other/model")
+    assert runtime.model == runtime.selected_model == "openrouter:other/model"
+    with pytest.raises(ValueError, match="MAI_LITE_MODEL"):
+        build(monkeypatch, tmp_path, explicit="unavailable")

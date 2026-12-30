@@ -1,11 +1,14 @@
-# MAI Portable — Windows / Linux llama.cpp 전용
+# MAI Portable — Windows / Linux 일반·Lite 모드
 
-MAI의 Portable 기본 실행은 llama.cpp 라우터를 사용한다. 기존 Ollama용 시작기, 모델 복사기, 별도 준비 스크립트는 폐기됐다. 현재 설치와 실행은 저장소 루트에서 수행한다.
+MAI의 Portable 기본 실행은 llama.cpp 라우터를 사용한다. 기존 Ollama용 시작기, 모델 복사기, 별도 준비 스크립트는 폐기됐다. 현재 설치와 실행은 저장소의 `python/`에서 수행한다. Lite는 클라우드 모델 전용이며 llama.cpp 로컬 실행기가 필요 없다.
 
 ## 명령
 
 | 작업 | Windows Git Bash / Linux Bash | Windows PowerShell | Windows CMD |
 |---|---|---|---|
+| Lite 설치 | `./mai.sh setup --lite` | `.\mai.ps1 setup -Lite` | `mai.cmd setup -Lite` |
+| Lite 점검 | `./mai.sh check --lite` | `.\mai.ps1 check -Lite` | `mai.cmd check -Lite` |
+| Lite 시작 | `./start.sh --lite` | `.\mai.ps1 start -Lite` | `mai.cmd start -Lite` |
 | 최초 설치 | `./mai.sh setup` | `.\mai.ps1 setup` | `mai.cmd setup` |
 | 환경 점검 | `./mai.sh check` | `.\mai.ps1 check` | `mai.cmd check` |
 | llama.cpp 업데이트 | `./mai.sh update` | `.\\mai.ps1 update` | `mai.cmd update` |
@@ -17,7 +20,7 @@ MAI의 Portable 기본 실행은 llama.cpp 라우터를 사용한다. 기존 Oll
 
 ```text
 MAI/
-  mai.sh, mai.ps1, mai.cmd
+  start.sh, mai.sh, mai.ps1, mai.cmd
   pyproject.toml, settings.yaml, .env
   portable/
     portable-sources.json           # Windows 릴리스 URL·SHA-256
@@ -36,7 +39,7 @@ MAI/
   MAI_MEMORY/                      # 별도 Git 저장소: SQLite 기억·대화·감사·분해기 기록 및 음성 프로필
 ```
 
-Linux는 Ubuntu 24.04 x86-64 호스트에서 실행하며 네이티브 Python·uv·llama.cpp는 `~/.cache/mai-portable/<프로젝트 경로 해시>/` 또는 `XDG_CACHE_HOME`에 준비한다. SSD에 있는 Windows `.exe`를 Linux에서 실행하지 않는다. Linux에는 `python3`, `git`, `curl`, `tar`, `sha256sum`, `flock`, `zstd` 및 Vulkan 드라이버 등 호스트 의존성이 필요하다.
+Linux는 Ubuntu 24.04 x86-64 호스트에서 실행하며 네이티브 Python·uv·llama.cpp는 `~/.cache/mai-portable/<프로젝트 경로 해시>/` 또는 `XDG_CACHE_HOME`에 준비한다. SSD에 있는 Windows `.exe`를 Linux에서 실행하지 않는다. Linux에는 `python3`, `git`, `curl`, `tar`, `sha256sum`, `flock`, `zstd` 등 호스트 의존성이 필요하며 일반 모드에는 Vulkan 드라이버도 필요하다.
 
 ## 설치
 
@@ -48,6 +51,8 @@ Python 패키지는 **`pyproject.toml`**의 기본·`dev` 의존성을 설치한
 
 `setup`은 Ornith 1.5 9B Q4_K_M GGUF와 BF16 projector를 `portable/portable-models/gguf/ornith_1.5_9b_Q4/`에 자동 다운로드한다. 공식 배포처의 SHA-256을 검증하고 기존 정상 파일은 재사용한다. 손상된 파일은 덮어쓰지 않고 명시적으로 오류를 반환하며, 기존 Q8 모델을 삭제하지 않는다. 추가 모델은 사용자가 별도로 설치한다.
 
+Lite 설치는 Python·uv 및 공통 패키지, Chromium을 준비하고 llama.cpp·GGUF 설치를 생략한다. 일반 설치를 먼저 할 필요는 없다. `check --lite`는 Python 및 설정 파일만 확인하며 API·모델 응답은 별도로 검증한다. 실제 API 키·모델 목록은 [클라우드 모델 안내](../docs/cloud-model-providers.md)를 따른다. Lite 재시작은 8000번만 확인하며 로컬 모델용 포트를 확인하지 않는다. 일반 모드는 8080/8081을 포함한다.
+
 ## llama.cpp 업데이트
 
 MAI를 종료한 후 `./mai.sh update`로 공식 SHA-256 검증 및 신규 실행 파일 테스트를 거쳐 llama.cpp만 교체한다. 이전 런타임과 매니페스트는 백업해 두며, Python·uv·GGUF·SQLite는 변경하지 않는다. 업데이트 뒤에는 `./mai.sh check`와 `./mai.sh start`를 실행한다.
@@ -56,9 +61,9 @@ MAI를 종료한 후 `./mai.sh update`로 공식 SHA-256 검증 및 신규 실�
 
 Windows 실행기는 `portable/start-portable-llamacpp-router.ps1`, Linux는 `portable/start-portable-llamacpp-linux.sh`다. 두 실행기는 `LLAMACPP_GGUF_DIRECTORY`의 실제 파일을 검증해 모델 목록을 만든다. 해당 프로세스에서 한 번에 **모델 한 개만 상주**시킨다.
 
-Main·Verifier·기억 추출은 UI에서 선택한 GGUF를 공통 사용하되 서로 다른 프롬프트·구조화 응답 계약을 따른다. 모델 전환은 기존 모델의 언로드 완료를 확인한 후 로드하며, 실패를 다른 모델로 자동 대체하지 않는다. Main의 KV를 디스크에 저장하거나 Verifier 이후 복원하지 않는다. 필요한 대화·툴 이력은 MAI의 원문 저장·메시지 구성 구조를 사용한다.
+일반 모드에서 로컬 모델을 선택하면 Main·Verifier·기억 추출은 동일 GGUF를 공통 사용하되 서로 다른 프롬프트·구조화 응답 계약을 따른다. 모델 전환은 기존 모델의 언로드 완료를 확인한 후 로드하며, 실패를 다른 모델로 자동 대체하지 않는다. Main의 KV를 디스크에 저장하거나 Verifier 이후 복원하지 않는다. 필요한 대화·툴 이력은 MAI의 원문 저장·메시지 구성 구조를 사용한다.
 
-Windows 기본 `-ContextSize`와 Linux `ctx-size`는 **131072**다. 모델의 실제 문맥 학습 길이, GPU 할당, 응답 품질과 속도는 환경별로 다르다. Windows는 실행기에 다른 `-ContextSize`를 명시할 수 있고 Linux는 런처 기본 프리셋을 수정해야 한다.
+Windows 및 Linux의 배포 `LLAMACPP_CONTEXT_SIZE`는 **65536**이다. 모델의 실제 문맥 학습 길이, GPU 할당, 응답 품질과 속도는 환경별로 다르다. Windows는 실행기에 다른 `-ContextSize`를 명시할 수 있고 Linux는 settings.yaml의 값을 사용한다.
 
 ## 백업과 운영상 주의
 

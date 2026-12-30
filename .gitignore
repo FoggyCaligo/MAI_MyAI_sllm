@@ -4,9 +4,9 @@
 !.env.example
 /MAI_MEMORY/
 /mai_uploads/
-/rust/target/
 /portable/portable-runtimes/
 /portable/portable-models/
 
 /portable/portable-downloads/
 /portable/portable-sources*.json
+

@@ -1,6 +1,8 @@
 # MAI llama.cpp 추론 백엔드와 장기 보존
 
-현재 MAI의 유일한 추론 백엔드는 [llama.cpp](https://github.com/ggml-org/llama.cpp)의 OpenAI 호환 `llama-server`다. Ollama 실행 파일·SDK·어댑터는 사용하지 않는다. 별도 제공자로 실패를 자동 우회하지 않는다.
+MAI 일반 모드의 로컬 추론 백엔드는 [llama.cpp](https://github.com/ggml-org/llama.cpp)의 OpenAI 호환 `llama-server`다. Ollama 실행 파일·SDK·어댑터는 사용하지 않는다. 별도 제공자로 실패를 자동 우회하지 않는다.
+
+일반 모드는 명시적 클라우드 모델을 선택할 수 있으며 Lite 모드는 로컬 추론 런타임을 실행하지 않는다.
 
 ## 모델과 런타임
 
@@ -21,6 +23,6 @@ MAI 본체 Git은 소스·설치 코드·문서의 복구를 목표로 하지만
 4. 새 릴리스의 배포자 SHA-256으로 검증된 실행 파일을 준비한다. 해시 불일치·기존 설치 영수증 불일치는 오류로 처리한다.
 5. Main 도구 호출, Verifier JSON, 기억 추출, 이미지 입력, 모델 전환을 실제로 시험한다.
 
-Windows와 Linux는 GPU 드라이버·런타임 바이너리·실행 권한이 다르다. GGUF와 개인 SQLite를 공유할 수 있어도 동일 바이너리를 양쪽에서 사용할 수는 없다. 128K 컨텍스트 설정은 모델과 GPU의 실제 지원을 보장하지 않는다.
+Windows와 Linux는 GPU 드라이버·런타임 바이너리·실행 권한이 다르다. GGUF와 개인 SQLite를 공유할 수 있어도 동일 바이너리를 양쪽에서 사용할 수는 없다. 현재 64K 컨텍스트 설정은 모델과 GPU의 실제 지원을 보장하지 않는다.
 
 자세한 구현 계약은 [GGUF 모델 선택](llamacpp-gguf-model-selection.md), [Portable 안내](../portable/README.md), [OS 경계](platform-boundary.md)를 참고한다.

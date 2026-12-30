@@ -77,7 +77,10 @@ def test_tool_requires_explicit_boolean_and_handoff(monkeypatch):
     receipt = asyncio.run(tool.invoke({"update": False}))
     assert receipt["status"] == "accepted"
     assert receipt["result_confirmed"] is False
-    assert observed == [{"update": False, "await_handoff": True}]
+    assert len(observed) == 1
+    assert observed[0]["update"] is False
+    assert observed[0]["await_handoff"] is True
+    assert isinstance(observed[0]["environ"], dict)
 
 
 def test_handoff_is_atomic_and_structured(monkeypatch, tmp_path):
@@ -229,3 +232,68 @@ def test_stop_reports_orphaned_gateway_without_killing(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="companion ports remain occupied"):
         module.stop_registered_server()
     assert module.IDENTITY.exists()
+
+
+def test_equal_revision_skips_dirty_tree_checks(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "same-commit\n")
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        assert "diff" not in args
+    monkeypatch.setattr(subprocess, "run", run)
+    assert module.preflight_update() is None
+    assert any("fetch" in args for args in calls)
+
+
+def test_detach_passes_clean_environment(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    seen = {}
+    class Process:
+        pid = 1234
+    def popen(*args, **kwargs):
+        seen.update(kwargs)
+        return Process()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    env = {"EXPLICIT_OVERRIDE": "present"}
+    assert module.detach(update=False, environ=env)["status"] == "accepted"
+    assert seen["env"] == env
+
+
+def test_lite_launcher_checks_only_api_port(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    ports = []
+    monkeypatch.setattr(module, "listening", lambda port: ports.append(port) or port == 8000)
+    process = type("Process", (), {"pid": 123, "poll": lambda self: None})()
+    module.wait_for_launcher(process, 1, lite=True)
+    assert ports == [8000]
+
+
+def test_lite_stop_ignores_unrelated_local_model_ports(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    module.DATA.mkdir(exist_ok=True)
+    module.IDENTITY.write_text(json.dumps({"schema":1,"root":str(module.ROOT.resolve()),
+        "pid":123,"identity":"matching","lite":True}),encoding="utf-8")
+    monkeypatch.setattr(module,"process_identity",lambda pid:"matching")
+    ports = []
+    monkeypatch.setattr(module,"listening",lambda port: ports.append(port) or port in (8080,8081))
+    monkeypatch.setattr(os,"kill",lambda *args:pytest.fail("Must not kill processes"))
+    module.stop_registered_server()
+    assert not module.IDENTITY.exists()
+    assert set(ports) == {8000}
+
+
+def test_restart_preserves_registered_lite_mode(monkeypatch, tmp_path):
+    module = configure_paths(monkeypatch, tmp_path)
+    module.DATA.mkdir(exist_ok=True)
+    module.IDENTITY.write_text(json.dumps({"schema":1,"root":str(module.ROOT.resolve()),
+        "pid":123,"identity":"matching","lite":True}),encoding="utf-8")
+    monkeypatch.setattr(subprocess,"check_output",lambda *a,**k:"dev")
+    stopped, ready, launched = [], [], []
+    monkeypatch.setattr(module,"stop_registered_server",lambda **kw:stopped.append(kw))
+    monkeypatch.setattr(module,"wait_for_launcher",lambda process,seconds,**kw:ready.append(kw))
+    monkeypatch.setattr(subprocess,"Popen",lambda command,**kw:launched.append(command) or type("P",(),{"pid":456})())
+    module.coordinate(update=False)
+    assert stopped == [{"lite_if_unregistered":True}]
+    assert ready == [{"lite":True}]
+    assert launched[0][-1] in ("--lite","-Lite")

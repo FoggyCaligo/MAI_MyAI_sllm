@@ -1,0 +1,36 @@
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const html = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static', 'index.html'), 'utf8');
+const start = html.indexOf('  function escapeHtml(');
+const end = html.indexOf('  function removeEmpty(', start);
+assert.ok(start >= 0 && end > start, '공통 Markdown 렌더러를 찾을 수 있어야 한다');
+const context = vm.createContext({});
+vm.runInContext(html.slice(start, end), context);
+const {renderInline, renderMarkdown} = context;
+
+assert.equal(renderInline('온유가 근무<br>09:00~20:00'), '온유가 근무<br>09:00~20:00');
+assert.equal(renderInline('서코<br/>드론 약속<BR />온유가'), '서코<br>드론 약속<br>온유가');
+assert.equal(renderInline('**온유가<br>근무**'), '<strong>온유가<br>근무</strong>');
+assert.equal(renderInline('*첫째<br>둘째*'), '<em>첫째<br>둘째</em>');
+assert.equal(renderInline('[일정<br>보기](https://example.com/)'), '<a href="https://example.com/" target="_blank" rel="noopener noreferrer">일정<br>보기</a>');
+assert.equal(renderInline('[주소](https://example.com/<br>)'), '<a href="https://example.com/&lt;br&gt;" target="_blank" rel="noopener noreferrer">주소</a>');
+assert.equal(renderInline('\x60<br>\x60'), '<code>&lt;br&gt;</code>');
+assert.equal(renderInline('\\<br>'), '&lt;br&gt;');
+assert.equal(renderInline('&lt;br&gt;'), '&amp;lt;br&amp;gt;');
+assert.equal(renderInline('<br onclick="alert(1)">'), '&lt;br onclick=&quot;alert(1)&quot;&gt;');
+assert.equal(renderInline('<img src=x onerror=alert(1)>'), '&lt;img src=x onerror=alert(1)&gt;');
+assert.equal(renderInline('<script>alert(1)</script>'), '&lt;script&gt;alert(1)&lt;/script&gt;');
+assert.equal(renderInline('[x](https://example.com/"onclick="x)'), '<a href="https://example.com/&quot;onclick=&quot;x" target="_blank" rel="noopener noreferrer">x</a>');
+assert.equal(renderMarkdown('첫째\n둘째'), '<p>첫째<br>둘째</p>');
+assert.equal(renderMarkdown('\x60\x60\x60html\n<br>\n\x60\x60\x60'), '<pre><code>&lt;br&gt;</code></pre>');
+const table = renderMarkdown('| 목 12/31 | 토 1/9 |\n| --- | --- |\n| 온유가 근무<br>09:00~20:00 | 서코<br>드론 약속 |');
+assert.ok(table.includes('<td style="text-align:left">온유가 근무<br>09:00~20:00</td>'));
+assert.ok(table.includes('<td style="text-align:left">서코<br>드론 약속</td>'));
+assert.ok(renderMarkdown('| A |\n| --- |\n| \x60<br>\x60 |').includes('<td style="text-align:left"><code>&lt;br&gt;</code></td>'));
+assert.equal(renderMarkdown('1. 첫째\n\n1. 둘째\n\n\n1. 셋째'), '<ol><li>첫째</li><li>둘째</li><li>셋째</li></ol>');
+assert.equal(renderMarkdown('3. 셋째\n\n4. 넷째\n\n문단\n\n1. 다시'), '<ol start="3"><li>셋째</li><li>넷째</li></ol><p>문단</p><ol><li>다시</li></ol>');
+assert.equal(renderMarkdown('- 첫째\n\n- 둘째\n\n1. 번호'), '<ul><li>첫째</li><li>둘째</li></ul><ol><li>번호</li></ol>');
+console.log('Markdown 줄바꿈 및 번호 목록 회귀 테스트 통과');

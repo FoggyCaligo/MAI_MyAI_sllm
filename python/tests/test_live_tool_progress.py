@@ -143,3 +143,36 @@ def test_model_turn_progress_preserves_optional_thinking_by_round() -> None:
         (2, "I should inspect the tool result first."),
         (3, ""),
     ]
+
+
+def test_tool_attempt_is_visible_before_handler_returns():
+    async def scenario():
+        registry = ToolRegistry()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(text):
+            entered.set()
+            await release.wait()
+            return text
+
+        registry.add(name="echo", description="Echo.", input_model=EchoInput, handler=handler)
+        adapter = FakeAdapter([
+            assistant_turn(calls=(NativeToolCall(name="tool_manual", arguments={"tools": ["echo"]}),)),
+            assistant_turn(calls=(NativeToolCall(name="echo", arguments={"text": "value"}),)),
+            assistant_turn(content="done"),
+        ])
+        starts, results = [], []
+        task = asyncio.create_task(AgentRuntime(adapter, registry).run_user_message(
+            "work", on_tool_start=lambda n, call: starts.append((n, call.name)),
+            on_tool_execution=results.append,
+        ))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            assert starts == [(1, "tool_manual"), (2, "echo")]
+            assert [result.name for result in results] == ["tool_manual"]
+        finally:
+            release.set()
+            await task
+        assert [result.name for result in results] == ["tool_manual", "echo"]
+
+    run(scenario())

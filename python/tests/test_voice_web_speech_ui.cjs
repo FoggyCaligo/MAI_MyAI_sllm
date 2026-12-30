@@ -57,10 +57,11 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
       requests.push(url);
       assert.equal(url, '/voice/config');
       return {ok: true, status: 200, headers: {get: () => 'application/json'}, async json() {
-        return {stt_provider: 'web_speech', enrolled: false, silence_seconds: 5};
+        return {stt_provider: 'web_speech', silence_seconds: 5, local_voice_profile: {enrolled: false, count: 0, max_profiles: 5, enrollment_min_speech_seconds: 3}};
       }};
     }
   };
+  sandbox.document.hidden = false;
   vm.runInNewContext(source, sandbox);
   const flush = async () => {for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));};
   // Manual TTS is independent: microphone stays inactive and no STT request is sent.
@@ -83,6 +84,9 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   assert.equal(element('tts-toggle-btn').title, 'Mute voice output');
   assert.equal(recognitions.length, 1);
   assert.equal(recognitions[0].started, true);
+  assert.equal(element('voice-enroll-btn').hidden, false, 'Profile control remains in the header during Web Speech');
+  assert.equal(element('voice-enroll-btn').disabled, true, 'Profile enrollment cannot interrupt active recognition');
+  assert.equal(element('voice-enroll-btn').textContent, 'Enroll voice');
   assert.deepEqual(requests, ['/voice/config']);
   const submitVoiceTurn = () => {
     element('msg-input').value = '';
@@ -131,5 +135,39 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   element('mic-btn').handlers.click();
   await flush();
   assert.equal(element('tts-toggle-btn').title, 'Mute voice output', 'mic on re-enables TTS');
-  console.log('PASS: STT/TTS independent; mic off-to-on enables TTS and retry never toggles it');
+  const setHidden = hidden => {
+    sandbox.document.hidden = hidden;
+    listeners.visibilitychange();
+  };
+  const first = recognitions.at(-1);
+  const staleEnd = first.onend;
+  const staleError = first.onerror;
+  setHidden(true);
+  assert.equal(first.aborted, true, 'Hidden tab stops the old recognizer');
+  assert.equal(element('mic-btn').title, 'Stop listening', 'Mic preference remains on');
+  staleEnd();
+  staleError({error: 'aborted'});
+  await flush();
+  assert.equal(recognitions.at(-1), first, 'Do not restart in the background');
+  assert.equal(sent, 4, 'Do not submit stale recognition');
+  setHidden(false);
+  await flush();
+  assert.notEqual(recognitions.at(-1), first, 'Foreground reopens Web Speech');
+  const countBeforeWait = recognitions.length;
+  submitVoiceTurn();
+  setHidden(true);
+  setHidden(false);
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait, 'No unverified interruption while waiting for answer');
+  synthesisError = null;
+  completeAnswer();
+  utterances.at(-1).onend();
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait + 1);
+  setHidden(true);
+  element('mic-btn').handlers.click();
+  setHidden(false);
+  await flush();
+  assert.equal(recognitions.length, countBeforeWait + 1, 'Manual off remains off on return');
+  console.log('PASS: STT/TTS independence, tab recovery, and no stale recognition');
 })().catch(error => {console.error(error); process.exitCode = 1;});

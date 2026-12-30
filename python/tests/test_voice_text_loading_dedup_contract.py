@@ -16,26 +16,16 @@ def test_voice_recognition_only_submits_the_standard_text_form():
     assert "const pending=addThinking();" in UI
 
 
-def test_form_submission_blocks_inflight_job_recovery_before_job_id():
-    assert "foregroundSubmissionEpoch += 1;" in CHAT
-    assert "foregroundSubmissions += 1;" in CHAT
-    assert "foregroundSubmissions -= 1;" in CHAT
-    assert "if (recovering || resettingConversation || currentSubmissionJobId || hasForegroundChat()) return;" in CHAT
-    assert "recoverySubmissionEpoch !== foregroundSubmissionEpoch" in CHAT
-    assert "if (!recoveredJobId || foregroundStarted() || currentSubmissionJobId) return;" in CHAT
+def test_chat_recovery_behavior():
+    import shutil
+    import subprocess
+    import pytest
 
-
-def test_stale_history_cannot_replace_foreground_loader():
-    assert "currentSubmissionJobId || hasForegroundChat() || !state?.token) return;" in CHAT
-    assert "epoch !== historyEpoch || resettingConversation ||" in CHAT
-    assert "renderPersistentHistory(Array.isArray(data.messages) ? data.messages : []);" in CHAT
-
-
-def test_job_owned_loading_row_and_terminal_job_deduplication():
-    assert "foregroundRow.dataset.chatJobId = jobId;" in CHAT
-    assert "row.dataset.chatJobId === recoveredJobId" in CHAT
-    assert "if (createdRecoveryPending) pending?.row?.remove();" in CHAT
-    assert "['completed', 'failed', 'cancelled'].includes(snapshot.status)" in CHAT
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for executing browser recovery behavior")
+    subprocess.run([node, str(ROOT / "tests/test_chat_recovery_behavior.cjs")],
+                   cwd=ROOT, check=True, timeout=30)
 
 
 def test_voice_auto_send_after_silence_and_resume_after_answer_unchanged():

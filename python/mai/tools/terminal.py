@@ -21,7 +21,7 @@ class TerminalRunInput(BaseModel):
 
     command: str = Field(min_length=1)
     cwd: str | None = None
-    shell: Literal['bash', 'cmd', 'powershell'] = 'bash'
+    shell: Literal['bash', 'cmd', 'powershell'] = Field(default='bash', description='Shell selector only; never pass an executable path.')
     temporary_outputs: list[str] = Field(default_factory=list)
 
 
@@ -173,7 +173,8 @@ async def _run_command(command: str, cwd: Path,
     return {
         "command": command,
         "cwd": str(cwd),
-        "shell": "powershell.exe" if shell == "powershell" else ("cmd.exe" if shell == "cmd" else platform.shell_description),
+        "shell": shell,
+        "shell_executable": "powershell.exe" if shell == "powershell" else ("cmd.exe" if shell == "cmd" else platform.shell_description),
         "shell_family": "powershell" if shell == "powershell" else ("cmd" if shell == "cmd" else platform.shell_family),
         "stdout": stdout,
         "stderr": stderr,
@@ -238,6 +239,7 @@ def register_terminal_tools(
             "Execute a shell script on the local PC with MAI process permissions. "
             "The default shell is Bash: Git Bash on Windows, and Bash on Linux. "
             "Omit shell to select Bash; shell=bash is also accepted explicitly. "
+            "The shell argument is a selector, never the shell_executable path. "
             "Write Bash commands using POSIX-compatible syntax, including pwd, ls, "
             "grep, find, pipes, && and semicolon separators. "
             "On Windows use Git Bash path conventions when constructing shell paths. "
@@ -287,7 +289,8 @@ def register_terminal_tools(
         category="terminal",
         metadata={
             "model_context": {
-                "shell": shell_description,
+                "shell": shell_family,
+                "shell_executable": shell_description,
                 "shell_family": shell_family,
                 "default_cwd": str(register_default_cwd),
                 "posix_shell_syntax": shell_family == "bash",

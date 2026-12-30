@@ -1,6 +1,6 @@
 # Linux 도구·런타임 점검
 
-**대상:** Ubuntu 24.04 x86-64 · llama.cpp · Bash. **판정:** 코드 경로 확인 / Linux 실기기 종단간 검증 미확인.
+**대상:** Ubuntu 24.04 x86-64 · Bash (일반 모드: llama.cpp, Lite: 클라우드 모델). **판정:** 코드 경로 확인 / Linux 실기기 종단간 검증 미확인.
 
 이전 점검 기록: [.old/linux-tool-audit.md](.old/linux-tool-audit.md). 설치 안내: [setup.md](../setup.md).
 
@@ -46,6 +46,8 @@ python3 portable/check-linux-gpu.py --require
 
 Linux 실행기는 `portable/start-portable-llamacpp-linux.sh`. 모델 카탈로그를 기반으로 `--models-preset`, `--models-max 1` 사용. Main·Verifier·기억 추출에 선택된 **동일 GGUF** 적용.
 
+Lite 전용 설치·점검은 `./mai.sh setup --lite`, `./mai.sh check --lite`, `./start.sh --lite`를 사용한다. GPU 검사, GGUF 검사 및 llama.cpp 실행은 필요 없다. `check --lite`는 Python 및 설정 파일을 확인하고, 설치 후 Chromium 동작, 실제 API 연결과 웹 UI 로그인은 별도로 검증한다.
+
 ## 3. 로컬 도구 점검
 
 | 기능 | 구현 경로 | Linux 확인 방법 |
@@ -64,7 +66,7 @@ Linux 실행기는 `portable/start-portable-llamacpp-linux.sh`. 모델 카탈로
 
 **이미지 계약:** 별도 Ollama `image_analyze` 없음. `LLAMACPP_MAIN_VISION`과 실제 GGUF/projector 호환성 필요.
 
-**Verifier 계약:** `MAI_VERIFIER_ENABLED`가 켜진 요청에서 기존 LFM 별도 모델이 아닌 현재 선택된 Main GGUF로 별도 검증 요청 수행. 기본 배포 값은 `false`다. 모델 상주는 유지할 수 있지만 KV Cache 공유는 보장하지 않음.
+**Verifier 계약:** `MAI_VERIFIER_ENABLED`가 켜진 요청에서 기존 LFM 별도 모델이 아닌 현재 선택된 Main 모델(일반 모드의 GGUF 또는 클라우드, Lite의 클라우드)로 별도 검증 요청 수행. 기본 배포 값은 `false`다. 모델 상주는 유지할 수 있지만 KV Cache 공유는 보장하지 않음.
 
 ## 4. 원격 워커·외부 접속
 

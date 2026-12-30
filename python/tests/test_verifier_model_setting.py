@@ -41,7 +41,7 @@ def test_production_verifies_with_the_selected_main_model(
     async def postprocess(**kwargs):
         pass
 
-    async def list_models():
+    async def list_models(*, refresh_cloud=True):
         return ("default-model", "ui-selected-model")
 
     monkeypatch.setattr(runtime_module.LlamaCppAdapter, "chat", chat)

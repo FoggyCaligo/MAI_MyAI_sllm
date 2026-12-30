@@ -12,8 +12,8 @@ FastAPI (인증·작업 관리·감사 로그)
 MAIRuntime (모델·도구·기억·Verifier 조립)
   ↓
 AgentRuntime / AgentLoop
-  ├─ llama.cpp Main ↔ 도구 호출
-  ├─ 검증: 수치 사전 검사 → 최종 사실 검증 → 선택적 품질 검토
+  ├─ 선택한 Main (llama.cpp 또는 클라우드 API) ↔ 도구 호출
+  ├─ 검증 ON: 수치 사전 검사 → 통합 구조화 검토 (수치·사실·작업·선택적 품질)
   │    └─ 반려 시 Main이 재조사·수정
   └─ 승인 후 대화 저장·비동기 기억 추출
 ```
@@ -23,13 +23,14 @@ AgentRuntime / AgentLoop
 | 웹·계정·작업 | `mai/app/server.py`, `resumable_chat.py` | 인증, HTTP API, 채팅 작업·복구, 감사 |
 | 조립 | `mai/app/runtime.py` | 계정별 도구·모델·기억·검증기 선택 |
 | 에이전트 | `mai/agent/runtime.py`, `loop.py` | Main 요청, 도구 반복, 답변 초안·교정 |
-| 추론 | `mai/llm/llamacpp.py` | llama.cpp OpenAI 호환 API 요청 |
+| 추론 | `mai/llm/llamacpp.py`, `cloud_api.py` | llama.cpp 및 OpenRouter/OpenAI/Anthropic 요청 |
 | 모델 상주·전환 | `mai/llm/llamacpp_router.py` | 모델 상태 조회·언로드·로드 확인 |
 | 검증 | `mai/agent/verification.py` | 수치·사실·선택적 품질 검토 |
 | 기억 | `mai/memory/` Native 엔진 | 그래프·SQLite FTS5·Fact 추출·WorkingGraph·Boolean Fact/Utterance 검색 |
 | 도구 | `mai/tools/`, `mai/agent/tool_results.py` | 로컬 작업 및 결과 원문·페이지네이션 |
 | 원격 PC | `mai/remote/` | 인증된 원격 Native 워커 호출 |
-| 실행·설치 | `mai.sh`, `mai.ps1`, `portable/` | OS별 설치·실행 및 GGUF 카탈로그 |
+| 실행·설치 | `start.sh`, `mai.sh`, `mai.ps1`, `portable/` | 일반/Lite 설치·실행, GGUF 카탈로그
+| 음성 | `mai/app/voice.py`, `static/voice-input.js` | 로컬 STT(계정별 복수 프로필) 또는 Web Speech, 등록 화자 작업·TTS 중 끼어들기 | |
 
 ## 2. 한 번의 사용자 요청
 
@@ -38,7 +39,7 @@ AgentRuntime / AgentLoop
 | 1 | 계정 확인, 이전 동일 사용자 비동기 기억 저장 작업 대기 |
 | 2 | 최근 대화·선택 모델 확인, 요청별 도구 등록소·결과 저장소 생성 |
 | 3 | Main 모델 추론 → 필요할 때 도구 활성화·실행 → 임시답변 |
-| 4 | Verifier 검증 → 승인 또는 근거를 첨부한 반려 |
+| 4 | 검증 ON인 경우 Verifier 검증 → 승인 또는 근거를 첨부한 반려 |
 | 5 | 반려 시 Main 재진입·재조사·수정. 교정 예산 소진·필수 계약 위반은 실패로 표시 |
 | 6 | 승인 답변 전달·대화 저장, 비동기 기억 추출·저장 후 호스트 `./tmp` 내부 정리(디렉터리는 유지) |
 
@@ -48,17 +49,17 @@ AgentRuntime / AgentLoop
 
 | 항목 | 현재 동작 |
 |---|---|
-| 추론 백엔드 | **llama.cpp 전용**. Ollama 어댑터 없음 |
-| 모델 선택 | 시작 시 GGUF 파일 카탈로그 생성. Owner UI에서 선택 가능 |
+| 추론 백엔드 | 일반: llama.cpp 및 명시적 클라우드 모델. Lite: 클라우드 전용. Ollama 어댑터 없음 |
+| 모델 선택 | 일반: GGUF 카탈로그와 허용된 클라우드 모델. Lite: 클라우드 모델만. Owner UI에서 선택 가능 |
 | 동시 상주 | llama.cpp 라우터 `--models-max 1` |
-| 역할별 모델 | **Main·Verifier·기억 추출 = 동일한 선택 GGUF** |
+| 역할별 모델 | **Main·Verifier·기억 추출 = 동일한 선택 모델** (로컬 GGUF 또는 클라우드) |
 | 추론 요청 | Main은 `think=True`; Verifier·기억 추출은 별도 요청·프롬프트 |
 | Main → Verifier | 동일 모델이 `loaded`이면 강제 언로드·재로드하지 않음 |
 | KV Cache | 역할 사이 KV 공유·복원 보장 없음 |
 | 다른 GGUF 선택 | 이전 모델 `unloaded` 확인 → 새 모델 `loaded` 확인 |
 | 모델 전환 실패 | 오류 보고. 다른 모델로 자동 대체하지 않음 |
 
-**Verifier를 활성화한 요청의 순서:** 수치 대조 → 사실·작업 근거 검증 → (활성화된 경우) 품질 검토. 배포 `settings.yaml`은 `MAI_VERIFIER_ENABLED: false`이므로 기본 요청에서는 이 단계 전체를 수행하지 않는다. `verify=true`로 활성화하거나 UI에서 검증을 켤 수 있다. 배포 설정 `MAI_ANSWER_QUALITY_REVIEW: false`, `MAI_VERIFIER_BLOCKING_MODE: critical`. 숫자·사실 검사는 품질 검토를 끄더라도 수행.
+**Verifier를 활성화한 요청의 순서:** Python 수치 대조 → 수치·사실·작업 근거·선택적 품질 검토를 통합한 구조화 모델 호출. 배포 `settings.yaml`은 `MAI_VERIFIER_ENABLED: false`이므로 기본 요청에서는 이 단계 전체를 수행하지 않는다. `verify=true`로 활성화하거나 UI에서 검증을 켤 수 있다. 배포 설정 `MAI_ANSWER_QUALITY_REVIEW: false`, `MAI_VERIFIER_BLOCKING_MODE: critical`. 숫자·사실 검사는 품질 검토를 끄더라도 수행하지만 critical은 일부 검증 이슈를 경고로만 남긴다.
 
 - 검증 입력: 현재 사용자 요청, 이전 대화의 노출 가능한 본문, 임시답변, 해당 요청의 성공한 도구 결과·실행 인수.
 - 제외: Main의 비공개 thinking, 이전 반려 초안의 일반 Assistant 증거화, 감사 DB의 자동 주입.
@@ -96,6 +97,7 @@ AgentRuntime / AgentLoop
 | 분해기 누적 데이터 | `MAI_MEMORY/sentence_breaker.sqlite3` |
 | 대화 | `MAI_MEMORY/chat.sqlite3` |
 | 감사 | `MAI_MEMORY/log.sqlite3` |
+| 화자 프로필 | `MAI_MEMORY/voice_profiles/` (계정별 최대 5개, 선택 경로 지원) |
 | 업로드 | `mai/mai_uploads/` |
 
 - **Owner:** 작업별 Workspace를 선택하여 호스트 및 인증된 원격 워커의 파일·터미널 기능 사용.
@@ -115,15 +117,17 @@ AgentRuntime / AgentLoop
 ./mai.sh start
 ```
 
-Windows Git Bash / Ubuntu 24.04 Bash 공통. Windows PowerShell은 `mai.ps1`, CMD는 `mai.cmd`. **llama.cpp 바이너리 업데이트**는 `./mai.sh update` 계약을 따름.
+Windows Git Bash / Ubuntu 24.04 Bash 공통. Windows PowerShell은 `mai.ps1`, CMD는 `mai.cmd`. Lite는 `./start.sh --lite` 또는 `./mai.ps1 start -Lite`로 실행한다. GGUF·로컬 모델 조회 및 서버를 건너뛰고 재시작은 8000만 확인한다. 일반 모드에서는 **llama.cpp 바이너리 업데이트**가 `./mai.sh update` 계약을 따름.
 
 | 설정 | 기본값 |
 |---|---|
 | `LLM_BACKEND` | `llamacpp` |
+| `MAI_LITE_MODEL` | 선택적 클라우드 기본 모델 |
+| `LLAMACPP_CONTEXT_SIZE` | `65536` |
 | `LLAMACPP_HOST` | `http://127.0.0.1:8080` |
 | `MODEL_MAX_OUTPUT_TOKENS` | `32768` |
 | `MODEL_REQUEST_TIMEOUT_SECONDS` | `500` |
-| `SESSION_HISTORY_MESSAGES` | `10` |
+| `SESSION_HISTORY_MESSAGES` | `16` |
 | `MAX_INLINE_TOOL_RESULT_CHARS` | `8000` |
 | `MAI_VERIFIER_ENABLED` | `false` |
 | `MAI_ANSWER_QUALITY_REVIEW` | `false` |

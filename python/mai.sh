@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ "${1:-}" == --lite ]]; then set -- start "$@"; fi
 case "$(uname -s)" in
   MINGW*|MSYS*)
     command -v cygpath >/dev/null 2>&1 || { echo "Git Bash cygpath required" >&2; exit 1; }
+    args=()
+    for arg in "$@"; do
+      if [[ "$arg" == --lite ]]; then args+=(-Lite); else args+=("$arg"); fi
+    done
+    set -- "${args[@]}"
     exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$root/mai.ps1")" "$@"
     ;;
   Linux)
@@ -15,6 +21,13 @@ case "$(uname -s)" in
 esac
 command="${1:-start}"
 if (( $# > 0 )); then shift; fi
+lite=0
+lite_args=()
+if [[ "${1:-}" == --lite && "$command" =~ ^(start|restart|end|setup|check)$ ]]; then
+  lite=1
+  lite_args=(--lite)
+  shift
+fi
 install_vulkan_option=0
 if [[ "$command" == setup && "${1:-}" == "--install-vulkan" ]]; then
   install_vulkan_option=1
@@ -27,14 +40,14 @@ case "$command" in
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/mai-portable/$id"
     python="$cache/python/bin/python3"
     [[ -x "$python" ]] || { echo "Portable Python missing; run ./mai.sh setup first" >&2; exit 1; }
-    exec "$python" "$root/portable/restart_mai.py" --detach --update
+    exec "$python" "$root/portable/restart_mai.py" --detach --update "${lite_args[@]}"
     ;;
   end)
     id="$(printf '%s' "$root" | sha256sum | cut -c1-24)"
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/mai-portable/$id"
     python="$cache/python/bin/python3"
     [[ -x "$python" ]] || { echo "Portable Python missing; run ./mai.sh setup first" >&2; exit 1; }
-    exec "$python" "$root/portable/restart_mai.py" --stop
+    exec "$python" "$root/portable/restart_mai.py" --stop "${lite_args[@]}"
     ;;
   update)
     id="$(printf '%s' "$root" | sha256sum | cut -c1-24)"
@@ -44,15 +57,26 @@ case "$command" in
     exec "$python" "$root/portable/update_llamacpp.py" --root "$root"
     ;;
   start)
+    if (( lite )); then
+      id="$(printf '%s' "$root" | sha256sum | cut -c1-24)"
+      cache="${XDG_CACHE_HOME:-$HOME/.cache}/mai-portable/$id"
+      python="$cache/python/bin/python3"
+      [[ -x "$python" ]] || { echo "Portable Python missing; run ./mai.sh setup --lite" >&2; exit 1; }
+      test -f "$root/.env" && test -f "$root/settings.yaml" || { echo "Configuration missing" >&2; exit 1; }
+      export PLAYWRIGHT_BROWSERS_PATH="$cache/playwright-browsers"
+      export PYTHONNOUSERSITE=1
+      exec "$python" "$root/scripts/run_server.py" --lite
+    fi
     exec bash "$root/portable/start-portable-llamacpp-linux.sh"
     ;;
   check)
-    python3 "$root/portable/check-linux-gpu.py" --require
+    if (( ! lite )); then python3 "$root/portable/check-linux-gpu.py" --require; fi
     test -f "$root/.env" || { echo "Missing .env" >&2; exit 1; }
     id="$(printf '%s' "$root" | sha256sum | cut -c1-24)"
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/mai-portable/$id"
     python="$cache/python/bin/python3"
     test -x "$python" || { echo "Portable Python missing; run ./mai.sh setup" >&2; exit 1; }
+    if (( lite )); then test -f "$root/settings.yaml"; exit; fi
     "$python" "$root/portable/check_llamacpp_catalog.py" --root "$root"
     test -x "$cache/llamacpp/bin/llama-server" || { echo "llama.cpp runtime missing" >&2; exit 1; }
     ;;
@@ -75,7 +99,7 @@ for utility in python3 curl tar sha256sum flock zstd git; do
 done
 install_chromium=1
 install_vulkan=$install_vulkan_option
-with_llamacpp=1
+with_llamacpp=$((1-lite))
 # GPU driver support is explicit, not an automatic privileged mutation.
 # AMD/Intel hosts can opt in to Ubuntu's Mesa Vulkan packages.
 if [[ "$install_vulkan" == 1 ]]; then
@@ -84,7 +108,7 @@ if [[ "$install_vulkan" == 1 ]]; then
   sudo apt-get install -y libvulkan1 mesa-vulkan-drivers vulkan-tools pciutils
 fi
 # Report the current driver state without requiring root for normal startup.
-python3 "$root/portable/check-linux-gpu.py" --require
+if (( with_llamacpp )); then python3 "$root/portable/check-linux-gpu.py" --require; fi
 
 manifest="$root/portable/portable-sources-linux.json"
 if [[ ! -f "$manifest" ]]; then
@@ -111,7 +135,7 @@ if data.get("schema_version") != 1 or data.get("target") != "ubuntu-24.04-amd64"
     raise ValueError("Linux manifest schema or target mismatch")
 if os.environ.get("MAI_LINUX_WITH_LLAMACPP") == "1" and "llamacpp" not in data:
     raise ValueError("Manifest lacks llama.cpp; regenerate with --include-llamacpp")
-names = ("python", "uv", "llamacpp")
+names = ("python", "uv", "llamacpp") if os.environ.get("MAI_LINUX_WITH_LLAMACPP") == "1" else ("python", "uv")
 for name in names:
     entry = data.get(name)
     if not isinstance(entry, dict) or not isinstance(entry.get("url"), str) or not isinstance(entry.get("sha256"), str):
@@ -174,7 +198,8 @@ install_archive() {
   rm -r -- "$staging"
 }
 
-runtimes=(uv python llamacpp)
+runtimes=(uv python)
+if (( with_llamacpp )); then runtimes+=(llamacpp); fi
 for name in "${runtimes[@]}"; do
   file="$(fetch "$name")"
   digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["sha256"].lower())' "$manifest" "$name")"
@@ -197,8 +222,8 @@ if [[ "$install_chromium" == 1 ]]; then
 fi
 echo "[Linux Portable] Host runtime prepared: $cache"
 if [[ "$with_llamacpp" == 1 ]]; then echo "llama.cpp available: portable/start-portable-llamacpp-linux.sh"; fi
-"$python" "$root/portable/install_default_model.py" --root "$root"
-echo "Run: ./mai.sh start"
+if (( with_llamacpp )); then "$python" "$root/portable/install_default_model.py" --root "$root"; fi
+echo "Run: ./mai.sh start ${lite_args[*]}"
 
   if [[ ! -f "$root/.env" ]]; then
     "$python" - "$root" <<'PY'
@@ -236,6 +261,6 @@ PY
     mai_linux_setup
     ;;
   *)
-    echo "Usage: ./mai.sh [start|restart|end|setup|check|update]" >&2; exit 2
+    echo "Usage: ./mai.sh [start|restart|end|setup|check|update] [--lite]" >&2; exit 2
     ;;
 esac
