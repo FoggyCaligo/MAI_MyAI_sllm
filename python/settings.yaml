@@ -67,3 +67,6 @@ VOICE_STT_PROVIDER: local
 
 # 원격 웹 호스팅 선택: none / tailscale / cloudflare. 비밀 토큰은 .env에만 저장.
 REMOTE_HOSTING_PROVIDER: tailscale
+
+# DeepSeek 모델 추론은 승인된 미국 호스팅 업체로 제한한다.
+OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST: '{"deepseek":["deepinfra"]}'

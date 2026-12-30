@@ -120,3 +120,22 @@ def test_restart_reloads_file_values_and_preserves_explicit_env(tmp_path, monkey
     assert os.environ["MAI_VERIFIER_ENABLED"] == "false"
     assert "TEST_REMOVED_CONFIG" not in os.environ
     assert os.environ["MAIN_MODEL"] == "explicit"
+
+
+def test_shared_settings_enforce_deepseek_private_provider():
+    import json
+    from pathlib import Path
+    from mai.app.settings import load_settings
+    from mai.llm.cloud_api import _openrouter_private_routing
+    from unittest.mock import patch
+
+    root = Path(__file__).resolve().parents[1]
+    env = {}
+    load_settings(root / "settings.yaml", environ=env)
+    assert json.loads(env["OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST"]) == {"deepseek": ["deepinfra"]}
+    with patch.dict("os.environ", env):
+        assert _openrouter_private_routing("deepseek/deepseek-v4.1-flash-1214") == {
+            "only": ["deepinfra"], "data_collection": "deny",
+            "zdr": True, "allow_fallbacks": False,
+        }
+        assert _openrouter_private_routing("openai/gpt-6-luna") is None
