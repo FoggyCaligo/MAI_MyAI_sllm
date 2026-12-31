@@ -61,6 +61,8 @@ def _insert_tool_catalog(model_history: list[Message], registry: ToolRegistry, s
             "Activated tools remain available throughout this run. "
             "Do not call an unactivated tool or invent its arguments. "
             "You may activate multiple tools in one tool_manual call. "
+            "For invocation-required actions, activate them only when prerequisites and required arguments are known. "
+            "First activate and execute source-reading tools if an action depends on their results. "
             "Tool catalog (JSON): "
             + json.dumps([
                 dict({"name": definition.name, "category": definition.category}, **(

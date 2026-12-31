@@ -37,6 +37,12 @@ class WorkspaceContext:
     def target(self) -> WorkspaceName:
         return self._current.target
 
+    @property
+    def client_connected(self) -> bool:
+        """Report observed worker availability without exposing session identities."""
+        session = remote_sessions.owner_session(self.owner_id)
+        return session is not None and session.connected
+
     def snapshot(self) -> WorkspaceSnapshot:
         """Capture the target at call entry; does not check worker liveness."""
         return self._current

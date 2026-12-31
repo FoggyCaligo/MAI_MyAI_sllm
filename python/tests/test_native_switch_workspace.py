@@ -51,3 +51,12 @@ def test_unconnected_client_switch_preserves_host(monkeypatch):
     with pytest.raises(RemoteExecutionError):
         asyncio.run(registry.get("switch_workspace").invoke({"target": "client"}))
     assert workspace.target == "host"
+
+def test_client_connection_status_is_observed_without_switch(monkeypatch):
+    from mai.remote import workspace as workspace_module
+    workspace = WorkspaceContext(owner_id="owner")
+    monkeypatch.setattr(workspace_module.remote_sessions, "owner_session", lambda owner: None)
+    assert workspace.client_connected is False
+    monkeypatch.setattr(workspace_module.remote_sessions, "owner_session", lambda owner: SimpleNamespace(connected=True))
+    assert workspace.client_connected is True
+    assert workspace.target == "host"

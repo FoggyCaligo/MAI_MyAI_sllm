@@ -180,16 +180,20 @@ def test_required_invocation_does_not_allow_fake_success_after_retry():
         input_model=EchoInput, handler=lambda text: {"status": "accepted"},
         activation_requires_invocation=True,
     )
+    blocked = json.dumps({"status":"blocked","explanation":"The operation was not executed.",
+                          "next_step":"Retry with the necessary arguments."})
     adapter = Adapter([
         turn(calls=[NativeToolCall(name="tool_manual", arguments={"tools": ["controlled_action"]})]),
         turn(content="It is done."),
         turn(content="It is done."),
+        turn(content=blocked),
     ])
-    import pytest
-    with pytest.raises(AgentRunFailure) as raised:
-        run(adapter, registry)
-    assert raised.value.error_type == "ActivatedToolNotInvokedError"
-    assert all(e.name != "controlled_action" for e in raised.value.context.tool_executions)
+    result = run(adapter, registry)
+    assert "not executed" in result.content and "controlled_action" in result.content
+    assert "It is done." not in result.content
+    assert all(e.name != "controlled_action" for e in result.tool_executions)
+    assert adapter.requests[-1].tools == ()
+    assert result.model_rounds == 4
 
 
 def test_optional_tool_activation_does_not_require_invocation():
@@ -200,3 +204,92 @@ def test_optional_tool_activation_does_not_require_invocation():
         turn(content="I chose not to use the optional tool."),
     ])
     assert run(adapter, registry).content == "I chose not to use the optional tool."
+
+def test_required_invocation_preserves_observed_prerequisite_failure():
+    from mai.remote.session import RemoteExecutionError
+    registry = ToolRegistry()
+    calls = []
+    def failed_read(text):
+        raise RemoteExecutionError("No authenticated connected remote worker for this owner")
+    registry.add(name="read_source", description="Read schedule source", input_model=EchoInput, handler=failed_read)
+    registry.add(name="controlled_action", description="Register schedule", input_model=EchoInput,
+                 handler=lambda text: calls.append(text), activation_requires_invocation=True)
+    adapter = Adapter([
+        turn(calls=[NativeToolCall(name="tool_manual", arguments={"tools": ["read_source", "controlled_action"]})]),
+        turn(calls=[NativeToolCall(name="read_source", arguments={"text": "calendar.csv"})]),
+        turn(content="Cannot read source; no registration."),
+        turn(content="Cannot read source; no registration."),
+        turn(content=json.dumps({"status":"blocked","explanation":"The worker is disconnected.",
+                                "next_step":"Reconnect or provide the source file."})),
+    ])
+    result = run(adapter, registry)
+    assert "No authenticated connected remote worker" in result.content
+    assert "controlled_action" in result.content
+    assert "not executed" in result.content
+    assert "Reconnect or provide the source file." in result.content
+    assert "Never invent" in str(adapter.requests[-2].messages)
+    assert adapter.requests[-1].tools == ()
+    assert adapter.requests[-1].response_format["properties"]["status"]["const"] == "blocked"
+    assert result.model_rounds == 5
+    assert calls == []
+    assert any(not e.ok for e in result.tool_executions)
+
+
+def test_required_invocation_retries_after_source_failure_and_can_complete():
+    registry = ToolRegistry()
+    reads = []
+    actions = []
+    def read(text):
+        reads.append(text)
+        if len(reads) == 1:
+            raise FileNotFoundError("source missing")
+        return {"title": "verified appointment"}
+    registry.add(name="read_source", description="Read source", input_model=EchoInput, handler=read)
+    registry.add(name="controlled_action", description="Register", input_model=EchoInput,
+                 handler=lambda text: actions.append(text) or {"status":"created"}, activation_requires_invocation=True)
+    adapter = Adapter([
+        turn(calls=[NativeToolCall(name="tool_manual", arguments={"tools": ["read_source", "controlled_action"]})]),
+        turn(calls=[NativeToolCall(name="read_source", arguments={"text": "wrong-path"})]),
+        turn(content="Source unavailable"),
+        turn(calls=[NativeToolCall(name="read_source", arguments={"text": "correct-path"})]),
+        turn(calls=[NativeToolCall(name="controlled_action", arguments={"text": "verified appointment"})]),
+        turn(content="Registered"),
+    ])
+    assert run(adapter, registry).content == "Registered"
+    assert actions == ["verified appointment"]
+
+
+def test_unactivated_invocation_does_not_discharge_required_action():
+    registry = ToolRegistry()
+    registry.add(name="controlled_action", description="Register", input_model=EchoInput,
+                 handler=lambda text: {"status":"created"}, activation_requires_invocation=True)
+    adapter = Adapter([
+        turn(calls=[NativeToolCall(name="controlled_action", arguments={"text":"unactivated"})]),
+        turn(calls=[NativeToolCall(name="tool_manual", arguments={"tools":["controlled_action"]})]),
+        turn(content="Done"),
+        turn(content="Done"),
+        turn(content=json.dumps({"status":"blocked","explanation":"Not registered.","next_step":"Try again."})),
+    ])
+    result = run(adapter, registry)
+    assert "controlled_action" in result.content and "not executed" in result.content
+    assert not any(e.name == "controlled_action" and e.handler_started for e in result.tool_executions)
+
+
+def test_blocked_report_rejects_tool_calls_and_invalid_status_without_executing():
+    registry = ToolRegistry()
+    calls = []
+    registry.add(name="controlled_action", description="Register", input_model=EchoInput,
+                 handler=lambda text: calls.append(text), activation_requires_invocation=True)
+    adapter = Adapter([
+        turn(calls=[NativeToolCall(name="tool_manual", arguments={"tools":["controlled_action"]})]),
+        turn(content="Done"),
+        turn(content="Done"),
+        turn(calls=[NativeToolCall(name="controlled_action", arguments={"text":"invented"})]),
+        turn(content=json.dumps({"status":"completed","explanation":"Fake success","next_step":"None"})),
+    ])
+    result = run(adapter, registry)
+    assert calls == []
+    assert "controlled_action" in result.content and "not executed" in result.content
+    assert "Fake success" not in result.content
+    assert "could not provide a valid recovery explanation" in result.content
+    assert result.model_rounds == 5

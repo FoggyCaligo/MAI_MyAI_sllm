@@ -85,6 +85,8 @@ AgentRuntime / AgentLoop
 
 **Workspace 실행 대상:** 새 Agent 작업은 `host`에서 시작한다. Owner는 `tool_manual`로 `switch_workspace`를 활성화하고 `target="client"`로 인증된 워커를 선택할 수 있다. 전환에 성공하면 **해당 작업의 이후 모든 Workspace 지원 도구**가 다른 전환이나 작업 종료까지 계속 client에서 실행된다. `target="host"`로 복귀한다. 도구별 `at_remote_pc` 인자는 없고, client 연결 실패 시 host로 자동 대체하지 않는다. 웹·브라우저·기억·호스트 제어 도구는 항상 MAI host에서 실행한다.
 
+**필수 도구 미실행 복구:** 선행 자료 확인 후에만 변경 도구를 활성화한다. 실제 호출 없이 답변을 끝내면 호출 누락 및 관측된 실패를 모델에 돌려보내 복구할 기회를 준다. 그래도 미실행이면 도구 없는 별도 모델 차례에서 실패 설명 및 다음 조치를 구조화해 일반 대화 답변으로 전달한다. 런타임은 실제 미실행 도구 및 관측된 실패를 표시하며, 실행하지 않은 동작을 성공으로 처리하지 않는다. 연결된 인증 워커의 유무도 각 모델 차례에서 전달하며, 브라우저 접속과 별도 워커 연결을 구분한다.
+
 **웹 공개는 별개:** `REMOTE_HOSTING_PROVIDER`의 Tailscale/Cloudflare 설정은 브라우저의 외부 접속용이며 원격 PC 도구 실행 권한을 생성하지 않음.
 
 참조: [도구 결과](TOOL_RESULT_PAGINATION.md), [원격 워커](remote-native-worker.md), [외부 웹 공개](remote-hosting.md).

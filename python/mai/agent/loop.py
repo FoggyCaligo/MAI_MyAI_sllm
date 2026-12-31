@@ -7,7 +7,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -75,6 +75,14 @@ class ActivatedToolNotInvokedError(AgentRuntimeError):
     """An explicitly activated, invocation-required tool was never called."""
 
 
+class BlockedActionReport(BaseModel):
+    """Model-authored explanation of an incomplete action, not an execution receipt."""
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["blocked"]
+    explanation: str = Field(min_length=1)
+    next_step: str = Field(min_length=1)
+
+
 class ToolUnavailableInRoundError(AgentRuntimeError):
     """The model called a registered tool that was not exposed in this round."""
 
@@ -99,6 +107,23 @@ class ToolExecution:
     @property
     def context_content(self) -> str:
         return self.content
+
+
+def _unresolved_handler_failures(executions: Sequence[ToolExecution]) -> list[ToolExecution]:
+    """Retain actual failures not superseded by a successful identical call."""
+    latest: dict[str, ToolExecution] = {}
+    for execution in executions:
+        if execution.handler_started:
+            latest[call_fingerprint(execution.name, execution.arguments)] = execution
+    return [execution for execution in latest.values() if not execution.ok]
+
+
+def _failure_summary(executions: Sequence[ToolExecution]) -> str:
+    descriptions = []
+    for execution in _unresolved_handler_failures(executions)[-3:]:
+        payload = json.loads(execution.audit_content)
+        descriptions.append(f"{execution.name}: {payload['message']}")
+    return "; ".join(descriptions)
 
 
 ToolExecutionObserver = Callable[[ToolExecution], None]
@@ -206,6 +231,8 @@ class AgentLoop:
         coverage_verification_retries = 0
         empty_final_retries = 0
         activation_completion_retries = 0
+        blocked_action_report: tuple[tuple[str, ...], str] | None = None
+        blocked_report_retries = 0
         pending_history_compactions: dict[int, str] = {}
         rejected_final_indices: list[int] = []
         rejection_feedback_indices: list[int] = []
@@ -326,14 +353,33 @@ class AgentLoop:
                         "role": "system",
                         "content": "Current task workspace (host-verified): "
                                    + workspace.target
+                                   + f"; authenticated client worker connected: {str(workspace.client_connected).lower()}"
                                    + ". This target persists for ALL subsequent workspace-capable tools in this task until another successful switch; "
                                    "web, browser, memory, restart, and host tools always run on host. "
                                    "To change target use switch_workspace(target=host|client), "
                                    "not a per-tool remote argument.",
                     })
-                _insert_tool_catalog(model_history, self.registry, activated_order)
-                active_tools = (manual_schema, *self.registry.native_schemas(activated_order))
-                active_tool_names = frozenset({"tool_manual", *activated_order})
+                if blocked_action_report is None:
+                    _insert_tool_catalog(model_history, self.registry, activated_order)
+                    active_tools = (manual_schema, *self.registry.native_schemas(activated_order))
+                    active_tool_names = frozenset({"tool_manual", *activated_order})
+                else:
+                    active_tools = ()
+                    active_tool_names = frozenset()
+                    missing, failures = blocked_action_report
+                    model_history.append({
+                        "role": "system",
+                        "content": (
+                            "The recovery attempt could not complete required operations. "
+                            "This round is a user-facing blocked-action report, never an execution. "
+                            "Do not call any tools or claim the incomplete actions were performed. "
+                            "Explain the observed problem and give a practical next step or focused "
+                            "question in the user's language. Use only the observed evidence. "
+                            "Return the structured report with status=blocked. "
+                            "Unexecuted operations: " + ", ".join(missing)
+                            + ". Observed unresolved failures: " + failures
+                        ),
+                    })
                 model_started = time.perf_counter()
                 try:
                     turn = await self.adapter.chat(ChatRequest(
@@ -341,6 +387,7 @@ class AgentLoop:
                         tools=active_tools,
                         think=think,
                         options=options,
+                        response_format=(BlockedActionReport.model_json_schema() if blocked_action_report is not None else None),
                         on_timeout_diagnostic=(
                             (lambda partial: on_model_timeout_diagnostic(round_number, partial))
                             if on_model_timeout_diagnostic is not None else None
@@ -418,6 +465,36 @@ class AgentLoop:
                     on_model_turn(round_number, turn)
                 history.append(working_message(turn.assistant_message))
 
+                if blocked_action_report is not None:
+                    missing, failures = blocked_action_report
+                    try:
+                        if turn.tool_calls:
+                            raise ValueError("blocked-action report must not call tools")
+                        report = BlockedActionReport.model_validate_json(turn.content, strict=True)
+                    except (ValueError, ValidationError):
+                        if blocked_report_retries < 1:
+                            blocked_report_retries += 1
+                            history.pop()
+                            history.append({"role": "system", "content": "The blocked-action report did not follow its schema. Return status=blocked, explanation, and next_step without tool calls."})
+                            record_timing(round_number, "blocked_report_retry", model_ms=model_elapsed_ms)
+                            round_number += 1
+                            continue
+                        # Report the observed failure even if the reporting model
+                        # cannot produce the required structured explanation.
+                        report = None
+                    status_text = (
+                        "Requested operations not executed: " + ", ".join(missing)
+                        + ".\n\nObserved execution context: " + failures
+                    )
+                    content = (report.explanation + "\n\n" + report.next_step + "\n\n" + status_text
+                               if report is not None else status_text + "\n\nThe model could not provide a valid recovery explanation.")
+                    turn = replace(turn, content=content, tool_calls=(),
+                                   assistant_message={"role": "assistant", "content": content})
+                    history[-1] = working_message(turn.assistant_message)
+                    # The actual incomplete status is appended from execution
+                    # records, not supplied by the model. Normal verification
+                    # below still applies when enabled.
+
                 if not turn.tool_calls:
                     # Some side-effecting native tools require a real invocation
                     # after activation. Never treat tool_manual success as the
@@ -426,14 +503,18 @@ class AgentLoop:
                     pending_actions = [
                         name for name in activated_tool_names
                         if self.registry.get(name).activation_requires_invocation
-                        and not any(execution.name == name for execution in executions)
+                        and not any(execution.name == name and execution.handler_started for execution in executions)
                     ]
-                    if pending_actions:
+                    if pending_actions and blocked_action_report is None:
+                        failed_prerequisites = _failure_summary(executions)
                         if activation_completion_retries >= 1:
-                            raise ActivatedToolNotInvokedError(
-                                "Activated required native tool(s) were never invoked: "
-                                + ", ".join(sorted(pending_actions))
+                            blocked_action_report = (
+                                tuple(sorted(pending_actions)),
+                                failed_prerequisites or "No unresolved handler failure was recorded; the required tool was not invoked.",
                             )
+                            record_timing(round_number, "blocked_action_report_requested", model_ms=model_elapsed_ms)
+                            round_number += 1
+                            continue
                         activation_completion_retries += 1
                         _LOG.warning(
                             "MAI missing required tool invocation round=%d tools=%s",
@@ -446,10 +527,16 @@ class AgentLoop:
                                 "these side-effecting native tools but never invoked them: "
                                 + ", ".join(sorted(pending_actions))
                                 + ". tool_manual only exposes a tool schema; it DOES NOT "
-                                "perform the operation. Call the actual activated tool "
-                                "using its declared arguments now. If execution fails, "
-                                "report that observed failure. Do not claim acceptance "
-                                "or success without a real tool invocation and receipt."
+                                "perform the operation. Only call the activated tool when "
+                                "its required arguments and prerequisites are established. "
+                                "If an earlier tool failed, safely resolve that prerequisite "
+                                "on the intended workspace if possible. Never invent "
+                                "arguments or invoke a side effect merely to satisfy this guard. "
+                                "If you cannot resolve the prerequisite, report the observed "
+                                "failure and the operation that remains unexecuted. "
+                                "Do not claim acceptance or success without a real receipt."
+                                + (" Observed unresolved tool failures: " + failed_prerequisites
+                                   if failed_prerequisites else "")
                             ),
                         })
                         record_timing(round_number, "activation_invocation_retry", model_ms=model_elapsed_ms)
@@ -596,7 +683,7 @@ class AgentLoop:
                             record_timing(round_number, "verification_retry", model_ms=model_elapsed_ms, tool_ms=tool_elapsed_ms, verifier_ms=int((time.perf_counter()-verification_started)*1000))
                             round_number += 1
                             continue
-                    record_timing(round_number, "completed", model_ms=model_elapsed_ms, tool_ms=tool_elapsed_ms, verifier_ms=int((time.perf_counter()-verification_started)*1000) if self.final_verifier is not None else 0)
+                    record_timing(round_number, "blocked_action_report" if blocked_action_report is not None else "completed", model_ms=model_elapsed_ms, tool_ms=tool_elapsed_ms, verifier_ms=int((time.perf_counter()-verification_started)*1000) if self.final_verifier is not None else 0)
                     _LOG.info("MAI final accepted round=%d", round_number)
                     for history_index in reversed(rejected_final_indices):
                         del history[history_index]
