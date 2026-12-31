@@ -39,7 +39,18 @@ def test_transient_poll_failure_keeps_the_detached_job_connected():
     )[0]
     assert "await sleep(pollDelayMs);\n        continue;" in poll
     assert "Connection lost while checking chat status." not in poll
-    assert "localStorage.removeItem(storageKey);" not in poll.split("if (res.status === 401)", 1)[0]
+    # Auth expiry is now detected only by the authoritative server marker.
+    guard = "if (isAuthInvalid(res)) return res;"
+    assert guard in poll
+    before_auth = poll.split(guard, 1)[0]
+    assert "localStorage.removeItem(storageKey);" not in before_auth
+    assert "if (currentSubmissionJobId !== jobId) break;" in before_auth
+    assert "response.status === 401 && response.headers.get('X-MAI-Auth-Invalid') === '1'" in RESUMABLE
+    # Proxy HTTP failures must also preserve the detached job.
+    retry = poll.split("if ([408, 429, 502, 503, 504].includes(res.status)) {", 1)[1].split("      }", 1)[0]
+    assert "await sleep(pollDelayMs);" in retry
+    assert "continue;" in retry
+    assert "localStorage.removeItem" not in retry
 
 
 def test_markdown_timestamp_filter_is_executable_not_comment_text():

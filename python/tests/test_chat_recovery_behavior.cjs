@@ -25,9 +25,10 @@ function harness(fetch) {
     rows.push(row);
     return {row,wrap,bubble};
   };
-  const host={replaceChildren(){cleared++; rows.splice(0);}};
+  const host={replaceChildren(){cleared++; rows.splice(0);},appendChild(){}};
   const document={
     visibilityState:'visible',
+    createElement:()=>({append(){}}),
     getElementById:id=>id==='messages'?host:null,
     querySelectorAll:s=>s==='.msg-row.mai'?rows:s==='.msg-row.mai .content-wrap'?rows.map(r=>r.querySelector('.content-wrap')):[],
     addEventListener(){},dispatchEvent:e=>events.push(e)
@@ -106,8 +107,68 @@ async function terminalRecovery(status) {
   assert.equal(h.requests.filter(u=>u==='/chat/jobs/resumed').length,1,'terminal job must not be recovered twice');
 }
 
+async function transientPolling() {
+  let attempts=0;
+  const completions=deferred();
+  const h=harness(url=>{
+    if (url==='/session/default') return Promise.resolve(response({messages:[]}));
+    if (url==='/chat/jobs/active') return Promise.resolve(response({jobs:[]}));
+    if (url==='/chat/jobs') return Promise.resolve(response({job_id:'retry'}));
+    if (url==='/chat/jobs/retry') {
+      attempts++;
+      if (attempts===1) return Promise.reject(Error('temporary disconnect'));
+      if (attempts===2) return Promise.resolve(new Response('{}',{status:503}));
+      return completions.promise;
+    }
+    throw Error('unexpected '+url);
+  });
+  await flush();
+  h.makeRow();
+  const result=h.window.fetch('/chat',{method:'POST'});
+  await flush();
+  assert.equal(JSON.parse(h.storage.get(key)).job_id,'retry');
+  // Both network rejection and HTTP 503 are retried using the same ID.
+  for(let i=0;i<500 && attempts<3;i++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(attempts,3);
+  assert.equal(JSON.parse(h.storage.get(key)).job_id,'retry');
+  completions.resolve({status:'completed',response:{answer:'done'}});
+  assert.equal((await result).status,200);
+  assert.equal(h.storage.has(key),false);
+}
+
+async function staleNotFoundDoesNotClearNewJob() {
+  let submissions=0;
+  let resolveOld;
+  const oldPoll=new Promise(resolve=>{resolveOld=resolve;});
+  const nextPoll=deferred();
+  const h=harness((url,init)=>{
+    if(url==='/session/default')return Promise.resolve(response({messages:[]}));
+    if(url==='/chat/jobs/active')return Promise.resolve(response({jobs:[]}));
+    if(url==='/chat/jobs')return Promise.resolve(response({job_id:++submissions===1?'old':'new'}));
+    if(url==='/chat/jobs/old' && init?.method==='DELETE')return Promise.resolve(response({status:'cancelled'}));
+    if(url==='/chat/jobs/old')return oldPoll;
+    if(url==='/chat/jobs/new')return nextPoll.promise;
+    throw Error('unexpected '+url);
+  });
+  await flush();
+  h.makeRow();
+  const old=h.window.fetch('/chat',{method:'POST'});
+  await flush();
+  h.makeRow();
+  const next=h.window.fetch('/chat',{method:'POST'});
+  await flush();
+  assert.equal(JSON.parse(h.storage.get(key)).job_id,'new');
+  resolveOld(new Response('{}',{status:404}));
+  assert.equal((await old).status,499);
+  assert.equal(JSON.parse(h.storage.get(key)).job_id,'new');
+  nextPoll.resolve({status:'completed',response:{answer:'new answer'}});
+  assert.equal((await next).status,200);
+}
+
 (async()=>{
   await foregroundGuards();
+  await transientPolling();
+  await staleNotFoundDoesNotClearNewJob();
   for(const status of ['completed','failed','cancelled'])await terminalRecovery(status);
   console.log('Foreground, stale history, and terminal recovery behavior passed');
 })().catch(e=>{console.error(e);process.exitCode=1;});

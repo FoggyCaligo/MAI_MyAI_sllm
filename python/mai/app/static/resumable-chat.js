@@ -381,11 +381,12 @@
   }
 
   async function pollJob(jobId) {
-    while (true) {
+    while (currentSubmissionJobId === jobId) {
       let res, data;
       try {
         ({response: res, data} = await readSnapshot(`/chat/jobs/${encodeURIComponent(jobId)}`));
       } catch (error) {
+        if (currentSubmissionJobId !== jobId) break;
         reportSyncFailure('Chat status connection failed', error);
         // The detached server job keeps running across a temporary browser,
         // mobile-network, or Funnel disconnect. Keep the same job id and
@@ -395,19 +396,22 @@
         continue;
       }
 
-      setSyncStatus();
+      // A cancelled job's slow response (including a 404 or auth error)
+      // must not overwrite the newer prompt or clear its saved job ID.
+      if (currentSubmissionJobId !== jobId) break;
       if (isAuthInvalid(res)) return res;
+      if ([408, 429, 502, 503, 504].includes(res.status)) {
+        reportSyncFailure('Chat status connection failed', new Error(`HTTP ${res.status}`));
+        await sleep(pollDelayMs);
+        continue;
+      }
+
+      setSyncStatus();
       if (res.status === 404) {
         localStorage.removeItem(storageKey);
         return jsonResponse({detail: 'Chat job not found.'}, 410);
       }
       if (!res.ok) return res;
-
-      // A cancelled job's slow polling response must not overwrite the newer
-      // prompt's thinking/tool log or clear the newer job from localStorage.
-      if (currentSubmissionJobId && currentSubmissionJobId !== jobId) {
-        return jsonResponse({detail: 'Request replaced by a new message.'}, 499);
-      }
       if (data.status === 'pending' || data.status === 'running' || data.status === 'cancelling') {
         renderLiveThinking(data.thinking, data.verification_rejections);
         renderLiveToolProgress(Array.isArray(data.tools) ? data.tools : [], data.active_tool);
@@ -427,6 +431,7 @@
       }
       await sleep(pollDelayMs);
     }
+    return jsonResponse({detail: 'Request replaced by a new message.'}, 499);
   }
 
   async function submitDetachedChat(init) {
