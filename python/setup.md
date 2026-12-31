@@ -192,6 +192,7 @@ Tailscale, 기억·도구·Verifier는 기존 방식대로 사용할 수 있다.
 | `SESSION_HISTORY_MESSAGES` | 최근 대화 메시지 수(배포 설정 16) |
 | `MAX_INLINE_TOOL_RESULT_CHARS` | 모델에게 보여주는 도구 결과 크기 |
 | `MAI_LITE_MODEL` | 선택적 Lite 기본 클라우드 모델 ID |
+| `MAI_MEMORY_MODEL` | 기억 사실 추출 모델 (`same_as_main` 기본값; 별도 등록 모델 ID 가능, Lite는 클라우드만) |
 | `VOICE_STT_PROVIDER` | `local` / `web_speech` (저장소 기본값: `web_speech`; 실제 값은 설정 우선순위에 따라 결정) |
 | `VOICE_MATCH_THRESHOLD` | 로컬 화자 유사도 기준 0.40 |
 | `VOICE_SILENCE_SECONDS` | 마지막 본인 발화 뒤 무음 5초 |

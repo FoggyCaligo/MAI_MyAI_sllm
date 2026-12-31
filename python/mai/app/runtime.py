@@ -184,6 +184,13 @@ class MAIRuntime:
                 raise ValueError("Lite mode requires a configured cloud model; set MAI_LITE_MODEL")
             if self.selected_model not in cloud:
                 self.selected_model = self.model
+        self.memory_model = os.environ.get("MAI_MEMORY_MODEL", "same_as_main").strip()
+        if not self.memory_model:
+            raise ValueError("MAI_MEMORY_MODEL must be non-empty")
+        if llm_backend == "lite" and self.memory_model != "same_as_main":
+            provider, separator, _ = self.memory_model.partition(":")
+            if not separator or provider not in PROVIDER_ENDPOINTS:
+                raise ValueError("MAI_MEMORY_MODEL must be a cloud model in lite mode")
         self.max_inline_tool_result_chars = max_inline_tool_result_chars
         self.upload_root = Path(upload_root).expanduser().resolve(strict=False)
         self.upload_root.mkdir(parents=True, exist_ok=True)
@@ -247,6 +254,23 @@ class MAIRuntime:
             self._adapters[clean_model] = adapter
         return adapter
 
+    async def _resolve_memory_model(self, selected_model: str, registered: tuple[str, ...]) -> str:
+        """Resolve the explicit extraction model without changing the UI selection."""
+        if self.memory_model == "same_as_main" or self.memory_model == selected_model:
+            return selected_model
+        model = self.memory_model
+        if ":" in model:
+            if model.startswith("openrouter:") and model not in configured_models():
+                await refresh_configured_models()
+            available = configured_models()
+        elif self.llm_backend == "lite":
+            raise ValueError("MAI_MEMORY_MODEL must be a cloud model in lite mode")
+        else:
+            available = registered if model in registered else await self.list_models(refresh_cloud=False)
+        if model not in available:
+            raise ValueError(f"MAI_MEMORY_MODEL is not registered: {model}")
+        return model
+
     def _fact_extractor_for(self, model: str) -> ModelFactExtractor:
         clean_model = model.strip()
         if not clean_model:
@@ -255,8 +279,8 @@ class MAIRuntime:
         if extractor is None:
             if clean_model in configured_models():
                 adapter = self._adapter_for(clean_model)
-            elif self.llm_backend == "lite":
-                raise ValueError("Local models are disabled in lite mode")
+            elif self.llm_backend == "lite" or ":" in clean_model:
+                raise ValueError("Cloud model not allowlisted or local models disabled in lite mode")
             else:
                 adapter = LlamaCppAdapter(
                     ModelConfig(model=clean_model, host=self.llamacpp_host, think=False),
@@ -429,9 +453,10 @@ class MAIRuntime:
             supports_vision=(self.model_supports_projector_vision(selected_model) if attachments else False),
         )
         adapter = self._adapter_for(selected_model)
-        # The selected GGUF is shared by Main, Verifier, and memory extraction.
+        # Verifier follows the UI selection; fact extraction has its own setting.
         verifier_adapter = adapter
-        fact_extractor = self._fact_extractor_for(selected_model)
+        memory_model = await self._resolve_memory_model(selected_model, registered)
+        fact_extractor = self._fact_extractor_for(memory_model)
 
         working = WorkingGraph()
         tool_result_store = ToolResultStore(max_inline_chars=self.max_inline_tool_result_chars)

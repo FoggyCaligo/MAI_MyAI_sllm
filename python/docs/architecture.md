@@ -52,7 +52,7 @@ AgentRuntime / AgentLoop
 | 추론 백엔드 | 일반: llama.cpp 및 명시적 클라우드 모델. Lite: 클라우드 전용. Ollama 어댑터 없음 |
 | 모델 선택 | 일반: GGUF 카탈로그와 허용된 클라우드 모델. Lite: 클라우드 모델만. Owner UI에서 선택 가능 |
 | 동시 상주 | llama.cpp 라우터 `--models-max 1` |
-| 역할별 모델 | **Main·Verifier·기억 추출 = 동일한 선택 모델** (로컬 GGUF 또는 클라우드) |
+| 역할별 모델 | **Main·Verifier = 동일한 선택 모델**, 기억 추출은 `MAI_MEMORY_MODEL`로 별도 지정 가능 |
 | 추론 요청 | Main은 `think=True`; Verifier·기억 추출은 별도 요청·프롬프트 |
 | Main → Verifier | 동일 모델이 `loaded`이면 강제 언로드·재로드하지 않음 |
 | KV Cache | 역할 사이 KV 공유·복원 보장 없음 |
@@ -123,6 +123,7 @@ Windows Git Bash / Ubuntu 24.04 Bash 공통. Windows PowerShell은 `mai.ps1`, CM
 |---|---|
 | `LLM_BACKEND` | `llamacpp` |
 | `MAI_LITE_MODEL` | 선택적 클라우드 기본 모델 |
+| `MAI_MEMORY_MODEL` | 사실 추출 전용 모델 (`same_as_main` 기본값) |
 | `LLAMACPP_CONTEXT_SIZE` | `65536` |
 | `LLAMACPP_HOST` | `http://127.0.0.1:8080` |
 | `MODEL_MAX_OUTPUT_TOKENS` | `32768` |

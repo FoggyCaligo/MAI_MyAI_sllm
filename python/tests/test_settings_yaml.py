@@ -139,3 +139,13 @@ def test_shared_settings_enforce_deepseek_private_provider():
             "zdr": True, "allow_fallbacks": False,
         }
         assert _openrouter_private_routing("openai/gpt-6-luna") is None
+
+def test_memory_model_setting_precedence(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text('MAI_MEMORY_MODEL: "same_as_main"\n', encoding="utf-8")
+    env = {}
+    load_settings(path, environ=env)
+    assert env["MAI_MEMORY_MODEL"] == "same_as_main"
+    explicit = {"MAI_MEMORY_MODEL": "openrouter:provider/small"}
+    load_settings(path, environ=explicit)
+    assert explicit["MAI_MEMORY_MODEL"] == "openrouter:provider/small"

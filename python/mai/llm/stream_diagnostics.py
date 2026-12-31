@@ -32,6 +32,7 @@ class PartialCompletion:
     chunks: int = 0
     reasoning_diagnostics: dict[str, Any] | None = None
     reasoning_details: list[dict[str, Any]] | None = None
+    usage: dict[str, Any] | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,8 @@ class PartialCompletion:
             raise ModelProtocolError("llama.cpp streaming chunk is not valid JSON") from exc
         if not isinstance(chunk, dict):
             raise ModelProtocolError("llama.cpp streaming chunk must be an object")
+        if isinstance(chunk.get("usage"), dict):
+            self.usage = chunk["usage"]
         choices = chunk.get("choices")
         if not isinstance(choices, list):
             raise ModelProtocolError("llama.cpp streaming choices must be a list")
@@ -145,7 +148,10 @@ class PartialCompletion:
         }
         if self.reasoning_details is not None:
             message["reasoning_details"] = self.reasoning_details
-        return {"choices": [{"finish_reason": self.finish_reason, "message": message}]}
+        result = {"choices": [{"finish_reason": self.finish_reason, "message": message}]}
+        if self.usage is not None:
+            result["usage"] = self.usage
+        return result
 
 
 async def stream_completion(

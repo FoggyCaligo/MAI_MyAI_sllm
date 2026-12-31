@@ -50,6 +50,7 @@ def test_extractor_preserves_new_fact_in_mixed_recall_style_message() -> None:
     assert request_payload["latest_user_message"].startswith("이거 기억해?")
     assert request_payload["successful_tool_results"] == []
     assert adapter.requests[0].think is False
+    assert adapter.requests[0].purpose == "memory"
     schema = adapter.requests[0].response_format
     assert isinstance(schema, dict)
     assert schema["type"] == "object"

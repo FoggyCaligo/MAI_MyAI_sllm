@@ -145,7 +145,7 @@ class CloudAPIAdapter:
         if tier not in {"default", "flex", "priority"}:
             raise ValueError("Invalid OPENROUTER_SERVICE_TIER")
         fallback = os.getenv("OPENROUTER_FLEX_FALLBACK", "true").lower() == "true"
-        logger = logging.getLogger(__name__)
+        logger = logging.getLogger("uvicorn.error")
         async def send(active_tier):
             body = dict(payload)
             timeout = self.config.request_timeout_seconds
@@ -158,11 +158,18 @@ class CloudAPIAdapter:
                 response = await client.post(endpoint, json=body, headers=headers)
                 response.raise_for_status()
                 result = response.json()
-            if self.provider == "openrouter" and isinstance(result, dict):
-                usage = result.get("usage") or {}
-                logger.info("OpenRouter requested_tier=%s actual_tier=%s provider=%s elapsed_seconds=%.3f cost=%s",
-                            active_tier, result.get("service_tier", "unknown"), result.get("provider", "unknown"),
-                            time.monotonic() - started, usage.get("cost"))
+            if isinstance(result, dict):
+                raw_usage = result.get("usage")
+                usage = raw_usage if isinstance(raw_usage, dict) else {}
+                logger.info(
+                    "MAI model_usage purpose=%s model=%s:%s requested_tier=%s actual_tier=%s "
+                    "provider=%s elapsed_seconds=%.3f input_tokens=%s output_tokens=%s total_tokens=%s cost=%s",
+                    request.purpose, self.provider, self.config.model, active_tier,
+                    result.get("service_tier", "unknown"), result.get("provider", "unknown"),
+                    time.monotonic() - started, usage.get("prompt_tokens", usage.get("input_tokens")),
+                    usage.get("completion_tokens", usage.get("output_tokens")),
+                    usage.get("total_tokens"), usage.get("cost"),
+                )
             return result
         try:
             try:

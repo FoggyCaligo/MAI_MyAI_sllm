@@ -488,7 +488,7 @@ class FinalGroundingVerifier:
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ),
-            tools=(), think=False, response_format=_UnifiedReviewPayload.model_json_schema(),
+            tools=(), think=False, purpose="verifier", response_format=_UnifiedReviewPayload.model_json_schema(),
         )
         result = await self._request_structured_review(
             request, _UnifiedReviewPayload, label="unified", on_audit_event=on_audit_event,

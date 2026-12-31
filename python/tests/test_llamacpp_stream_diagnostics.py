@@ -231,3 +231,12 @@ def test_local_stream_preserves_empty_array_but_not_incomplete_state():
         partial.completed_response()
     partial.consume("[DONE]")
     assert partial.completed_response()["choices"][0]["message"]["reasoning_details"] == []
+
+def test_stream_preserves_usage_trailer():
+    from mai.llm.stream_diagnostics import PartialCompletion
+    partial = PartialCompletion()
+    partial.consume(json.dumps({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}))
+    usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
+    partial.consume(json.dumps({"choices": [], "usage": usage}))
+    partial.consume("[DONE]")
+    assert partial.completed_response()["usage"] == usage

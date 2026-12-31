@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import base64
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -77,6 +78,13 @@ class LlamaCppAdapter:
             raise ModelRequestError(
                 f"llama.cpp chat request failed model={self.config.model}: {type(exc).__name__}: {exc}"
             ) from exc
+        raw_usage = result.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        logging.getLogger("uvicorn.error").info(
+            "MAI model_usage purpose=%s model=%s provider=llamacpp input_tokens=%s output_tokens=%s total_tokens=%s cost=None",
+            request.purpose, self.config.model, usage.get("prompt_tokens"),
+            usage.get("completion_tokens"), usage.get("total_tokens"),
+        )
         choices = result.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise ModelProtocolError("llama.cpp response missing choices")

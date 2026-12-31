@@ -17,7 +17,7 @@
 
 ## 검증 순서와 설정
 
-Main·Verifier·기억 추출은 현재 UI에서 선택한 동일 모델(로컬 GGUF 또는 OpenRouter/OpenAI/Anthropic)을 사용한다. Lite에서도 검증을 사용할 수 있다. 서로 다른 모델을 지정하는 `VERIFIER_MODEL` 구성은 폐기했다. 검증 초안마다 **단일 구조화 모델 호출**로 활성화된 수치·사실·작업 근거·품질 프롬프트를 통합한다. Python 수치 사전 검사는 모델 호출 없이 먼저 실행된다. 배포 `settings.yaml`에는 `MAI_VERIFIER_BLOCKING_MODE: critical`이 지정되어 있다. `critical`은 입증된 중대한 문제 위주로 차단하고 `strict`는 모든 유효한 이슈를 차단한다. 직접 `FinalGroundingVerifier`를 생성하면 기본 모드는 `strict`다. 로컬 모델의 문맥 상한은 llama.cpp 런처 설정을 따른다. 클라우드는 공급자의 구조화 응답 지원 여부에 의존하며 추가 백엔드로 fallback하지 않는다.
+Main·Verifier는 현재 UI에서 선택한 동일 모델(로컬 GGUF 또는 OpenRouter/OpenAI/Anthropic)을 사용한다. 기억 추출은 `MAI_MEMORY_MODEL`로 별도 지정할 수 있다. Lite에서도 검증을 사용할 수 있다. 서로 다른 모델을 지정하는 `VERIFIER_MODEL` 구성은 폐기했다. 검증 초안마다 **단일 구조화 모델 호출**로 활성화된 수치·사실·작업 근거·품질 프롬프트를 통합한다. Python 수치 사전 검사는 모델 호출 없이 먼저 실행된다. 배포 `settings.yaml`에는 `MAI_VERIFIER_BLOCKING_MODE: critical`이 지정되어 있다. `critical`은 입증된 중대한 문제 위주로 차단하고 `strict`는 모든 유효한 이슈를 차단한다. 직접 `FinalGroundingVerifier`를 생성하면 기본 모드는 `strict`다. 로컬 모델의 문맥 상한은 llama.cpp 런처 설정을 따른다. 클라우드는 공급자의 구조화 응답 지원 여부에 의존하며 추가 백엔드로 fallback하지 않는다.
 
 1. **수치 사전 검사:** Python이 `conversation_context`의 유저 발화와 현재 요청의 성공한 도구 결과에서 수치·날짜를 대조한다. 단순 표기 불일치는 통합 모델 요청 내 수치검증 기준으로 보내며 Python 예외는 오류로 유지한다.
 2. **통합 최종 검토:** 단일 호출에서 현재 답변 후보의 주장, 근거 범위, 날짜, 외부 작업 성공 여부를 확인한다. 활성화된 수치·사실·작업 근거·품질 기준과 하나의 통합 JSON 스키마를 이 호출에 포함한다.

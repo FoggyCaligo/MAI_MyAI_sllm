@@ -9,9 +9,12 @@ from mai.app.selected_model import SelectedModelStore
 
 CLOUD = "openrouter:provider/model"
 
-def build(monkeypatch, tmp_path, cloud=(CLOUD,), model="local-default", explicit=None):
+def build(monkeypatch, tmp_path, cloud=(CLOUD,), model="local-default", explicit=None, memory=None):
     monkeypatch.setattr(mod, "configured_models", lambda: cloud)
     monkeypatch.delenv("MAI_LITE_MODEL", raising=False)
+    monkeypatch.delenv('MAI_MEMORY_MODEL', raising=False)
+    if memory is not None:
+        monkeypatch.setenv('MAI_MEMORY_MODEL', memory)
     if explicit is not None:
         monkeypatch.setenv("MAI_LITE_MODEL", explicit)
     for name in ("DownloadLinkStore", "MemoryGraphRepository",
@@ -67,3 +70,47 @@ def test_lite_explicit_configured_model(monkeypatch, tmp_path):
     assert runtime.model == runtime.selected_model == "openrouter:other/model"
     with pytest.raises(ValueError, match="MAI_LITE_MODEL"):
         build(monkeypatch, tmp_path, explicit="unavailable")
+
+def test_independent_memory_model_lite(monkeypatch, tmp_path):
+    other = "openrouter:provider/small"
+    runtime = build(monkeypatch, tmp_path, cloud=(CLOUD, other),
+                    explicit=CLOUD, memory=other)
+    monkeypatch.setattr(mod.httpx, "AsyncClient", Mock(side_effect=AssertionError("local HTTP")))
+    assert asyncio.run(runtime._resolve_memory_model(CLOUD, (CLOUD, other))) == other
+    assert asyncio.run(runtime.select_model(other)) == other
+    assert asyncio.run(runtime._resolve_memory_model(other, (CLOUD, other))) == other
+    assert runtime._fact_extractor_for(other).adapter.config.model == "provider/small"
+    assert runtime._adapter_for(CLOUD) is not runtime._fact_extractor_for(other).adapter
+
+
+def test_memory_same_as_main_follows_current_selection(monkeypatch, tmp_path):
+    other = "openrouter:provider/small"
+    runtime = build(monkeypatch, tmp_path, cloud=(CLOUD, other), explicit=CLOUD)
+    for selected in (CLOUD, other):
+        assert asyncio.run(runtime._resolve_memory_model(selected, (CLOUD, other))) == selected
+
+
+def test_independent_memory_model_rejects_local_in_lite(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="MAI_MEMORY_MODEL"):
+        build(monkeypatch, tmp_path, memory="local-small")
+
+
+def test_independent_memory_model_rejects_unregistered_cloud(monkeypatch, tmp_path):
+    runtime = build(monkeypatch, tmp_path, memory="openrouter:provider/missing")
+    refresh = AsyncMock(return_value=(CLOUD,))
+    monkeypatch.setattr(mod, "refresh_configured_models", refresh)
+    with pytest.raises(ValueError, match="MAI_MEMORY_MODEL is not registered"):
+        asyncio.run(runtime._resolve_memory_model(CLOUD, (CLOUD,)))
+    refresh.assert_awaited_once()
+
+
+def test_normal_memory_model_can_use_local_with_cloud_main(monkeypatch):
+    runtime = mod.MAIRuntime.__new__(mod.MAIRuntime)
+    runtime.llm_backend = "llamacpp"
+    runtime.memory_model = "local-small"
+    runtime.list_models = AsyncMock(return_value=("local-small", CLOUD))
+    assert asyncio.run(runtime._resolve_memory_model(CLOUD, (CLOUD,))) == "local-small"
+    runtime.list_models.assert_awaited_once_with(refresh_cloud=False)
+    runtime.list_models = AsyncMock(return_value=(CLOUD,))
+    with pytest.raises(ValueError, match="MAI_MEMORY_MODEL is not registered"):
+        asyncio.run(runtime._resolve_memory_model(CLOUD, (CLOUD,)))

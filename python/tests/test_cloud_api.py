@@ -329,3 +329,35 @@ def test_invalid_private_provider_policy_fails_before_request(monkeypatch, inval
     adapter = CloudAPIAdapter("openrouter", ModelConfig(model="deepseek/deepseek-v4-pro"))
     with pytest.raises(ValueError, match="OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST"):
         adapter._openai_payload(ChatRequest(messages=()))
+
+def test_cloud_usage_log_distinguishes_memory_and_main(monkeypatch, caplog):
+    import asyncio
+    import httpx
+    import logging
+    from mai.llm import cloud_api
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setenv("OPENROUTER_SERVICE_TIER", "default")
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def post(self, endpoint, json, headers):
+            assert "purpose" not in json
+            return httpx.Response(200, request=httpx.Request("POST", endpoint), json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 5,
+                          "total_tokens": 47, "cost": 0.001},
+            })
+
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/small"))
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        for purpose in ("main", "memory", "verifier"):
+            asyncio.run(adapter.chat(ChatRequest(messages=(), purpose=purpose)))
+    for purpose in ("main", "memory", "verifier"):
+        assert f"purpose={purpose} model=openrouter:vendor/small" in caplog.text
+    assert "input_tokens=42 output_tokens=5 total_tokens=47 cost=0.001" in caplog.text

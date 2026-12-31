@@ -63,7 +63,7 @@ class FactExtractor(Protocol):
 
 
 class ModelFactExtractor:
-    """Small judgment-only post-response extractor using an llama.cpp adapter."""
+    """Small judgment-only post-response extractor using a provider-neutral adapter."""
 
     def __init__(self, adapter: LlamaCppAdapter, *, timeout_seconds: float | None = None) -> None:
         if timeout_seconds is not None and timeout_seconds <= 0:
@@ -92,6 +92,7 @@ class ModelFactExtractor:
             ),
             tools=(),
             think=False,
+            purpose="memory",
             response_format=_FactExtractionPayload.model_json_schema(),
         )
         try:

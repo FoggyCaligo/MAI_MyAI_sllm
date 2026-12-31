@@ -50,7 +50,7 @@ Lite 모드는 GGUF 목록/파일 검사, llama.cpp 실행 및 로컬 모델 HTT
 
 | 구성 | 위치·역할 |
 |---|---|
-| 메인·Verifier·기억 추론 | `mai/llm/llamacpp.py`, `cloud_api.py`; 선택한 로컬 또는 클라우드 모델 공통 사용 |
+| 메인·Verifier·기억 추론 | `mai/llm/llamacpp.py`, `cloud_api.py`; Main·Verifier는 선택 모델, 기억 추출은 `MAI_MEMORY_MODEL`로 독립 지정 가능 |
 | 에이전트 실행·도구 호출 | `mai/agent/` |
 | 사실·수치 검증 | `mai/agent/verification.py` |
 | 기억과 검색 | `mai/memory/`, SQLite와 FTS5 |
