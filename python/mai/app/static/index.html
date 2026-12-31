@@ -120,10 +120,15 @@
     .clipboard-preview button { position:absolute; top:2px; right:2px; border:0; border-radius:6px; background:var(--bg); color:var(--danger); cursor:pointer; }
     #input-row { display:flex; align-items:flex-end; gap:10px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:9px 11px; }
     #input-row:focus-within { border-color:var(--accent-dim); }
-    #upload-btn { width:31px; height:31px; display:grid; place-items:center; flex-shrink:0; border:1px solid var(--border); border-radius:8px; color:var(--text-dim); cursor:pointer; user-select:none; }
+    #attachment-picker { position:relative; flex-shrink:0; }
+    #upload-btn { background:transparent; padding:0; width:31px; height:31px; display:grid; place-items:center; flex-shrink:0; border:1px solid var(--border); border-radius:8px; color:var(--text-dim); cursor:pointer; user-select:none; }
     #upload-btn:hover { color:var(--text); border-color:var(--accent-dim); }
     #upload-btn.busy { opacity:.45; pointer-events:none; }
-    #file-input { display:none; }
+    #file-input, #photo-input { display:none; }
+    #attachment-options { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:140px; padding:5px; border:1px solid var(--border); border-radius:9px; background:var(--surface); box-shadow:0 4px 16px #0005; }
+    #attachment-options[hidden] { display:none; }
+    #attachment-options button { display:block; width:100%; border:0; border-radius:6px; padding:10px 12px; background:transparent; color:var(--text); text-align:left; font:inherit; cursor:pointer; white-space:nowrap; }
+    #attachment-options button:hover, #attachment-options button:focus-visible { background:var(--bg); }
     #msg-input { -webkit-user-modify:read-write; flex:1; min-width:0; min-height:24px; max-height:150px; overflow-y:auto; white-space:pre-wrap; overflow-wrap:anywhere; border:none; outline:none; background:transparent; color:var(--text); font:14px/1.5 var(--font); }
     #msg-input[data-empty="true"]::before { content:attr(data-placeholder); color:var(--text-dim); pointer-events:none; position:absolute; }
     #send-btn { border:none; border-radius:8px; padding:0; background:var(--accent); color:#fff; font-size:13px; font-weight:600; cursor:pointer; flex-shrink:0; }
@@ -211,7 +216,15 @@
       <div id="upload-status" role="status" aria-live="polite"></div>
       <div id="clipboard-previews" aria-label="Attachment previews"></div>
       <div id="input-row">
-        <label id="upload-btn" title="Attach file" aria-label="Attach file"><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><input id="file-input" type="file" multiple aria-label="Attach file" /></label>
+        <div id="attachment-picker">
+          <button id="upload-btn" type="button" title="Attach" aria-label="Attach" aria-expanded="false" aria-controls="attachment-options"><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+          <div id="attachment-options" hidden>
+            <button id="choose-photos" type="button">Photos</button>
+            <button id="choose-files" type="button">Files</button>
+          </div>
+          <input id="photo-input" type="file" accept="image/*" multiple aria-label="Choose photos" />
+          <input id="file-input" type="file" multiple aria-label="Choose files" />
+        </div>
         <div id="msg-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="Message..." data-empty="true"></div>
         <button id="mic-btn" type="button" title="Start listening" aria-label="Start listening" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg></button>
         <button id="tts-toggle-btn" class="muted" type="button" title="Enable voice output" aria-label="Enable voice output" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/><path class="mute-line" d="M3 3 21 21"/></svg></button>
@@ -861,7 +874,7 @@
     if(event.inputType==='insertFromPaste')handleComposerPaste(event,event.dataTransfer);
   });
   $input.addEventListener('drop',event=>handleComposerPaste(event,event.dataTransfer));
-  document.addEventListener('mai:session-ended',clearDraftImages);
+  document.addEventListener('mai:session-ended',()=>{clearDraftImages();setAttachmentOptions(false);});
   async function uploadClipboardImages() {
     const references = [];
     const uploadToken=state.token;
@@ -881,9 +894,37 @@
     }
     return references;
   }
-  $fileInput.addEventListener('change',async()=>{
-    const files=Array.from($fileInput.files||[]);
-    $fileInput.value='';
+  const $attachmentPicker=document.getElementById('attachment-picker');
+  const $attachmentOptions=document.getElementById('attachment-options');
+  const $photoInput=document.getElementById('photo-input');
+  function setAttachmentOptions(open){
+    $attachmentOptions.hidden=!open;
+    $uploadBtn.setAttribute('aria-expanded',String(open));
+  }
+  $uploadBtn.addEventListener('click',()=>{
+    if(uploadingClipboardImages||uploadingFiles)return;
+    setAttachmentOptions($attachmentOptions.hidden);
+  });
+  document.getElementById('choose-photos').addEventListener('click',()=>{
+    setAttachmentOptions(false);
+    $photoInput.click();
+  });
+  document.getElementById('choose-files').addEventListener('click',()=>{
+    setAttachmentOptions(false);
+    $fileInput.click();
+  });
+  document.addEventListener('click',event=>{
+    if(!$attachmentPicker.contains(event.target))setAttachmentOptions(false);
+  });
+  $attachmentPicker.addEventListener('keydown',event=>{
+    if(event.key==='Escape'&&!$attachmentOptions.hidden){
+      event.preventDefault();setAttachmentOptions(false);$uploadBtn.focus();
+    }
+  });
+  async function handleSelectedFiles(event){
+    const picker=event.currentTarget;
+    const files=Array.from(picker.files||[]);
+    picker.value='';
     if(!files.length||uploadingClipboardImages||uploadingFiles)return;
     const images=files.filter(file=>file.type.startsWith('image/')||imageType(file));
     enqueueImages(images);
@@ -910,7 +951,9 @@
       $input.focus();
     }catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent='Upload failed: '+err.message;}
     finally{uploadingFiles=false;$uploadBtn.classList.remove('busy');syncSendButton();}
-  });
+  }
+  $fileInput.addEventListener('change',handleSelectedFiles);
+  $photoInput.addEventListener('change',handleSelectedFiles);
   $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.innerText.trim();if(uploadingClipboardImages||uploadingFiles||switchingModel)return;let attachments=[];if(!message && clipboardImages.length === 0){
     if(activeChat){
       if(replacingChat)return;

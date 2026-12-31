@@ -82,6 +82,13 @@ def test_composer_uses_structured_images_for_file_picker_and_clipboard():
     import re
     assert 'contenteditable="true"' in re.search(r'<div id="msg-input"[^>]+>', html).group()
     assert "multiple" in re.search(r'<input id="file-input"[^>]+>', html).group()
+    photos = re.search(r'<input id="photo-input"[^>]+>', html).group()
+    assert "multiple" in photos and 'accept="image/*"' in photos
+    assert "$fileInput.addEventListener('change',handleSelectedFiles)" in html
+    assert "$photoInput.addEventListener('change',handleSelectedFiles)" in html
+    assert "Array.from(picker.files||[])" in html
+    assert "$photoInput.click()" in html
+    assert "$fileInput.click()" in html
     assert "enqueueImages(images)" in html
     assert "enqueueImages(files)" in html
     assert "item.getAsFile()" in html
