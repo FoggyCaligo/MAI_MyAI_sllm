@@ -85,7 +85,13 @@ def test_composer_uses_structured_images_for_file_picker_and_clipboard():
     assert "enqueueImages(images)" in html
     assert "enqueueImages(files)" in html
     assert "item.getAsFile()" in html
-    assert "navigator.clipboard.read()" in html
+    assert "paste-image-btn" not in html
+    assert "navigator.clipboard.read()" not in html
+    assert "-webkit-user-modify:read-write" in html
+    assert "attachPastedImages(event,event.clipboardData)" in html
+    assert "attachPastedImages(event,event.dataTransfer)" in html
+    assert "event.inputType==='insertFromPaste'" in html
+    assert "!event.isComposing" in html
     assert "openImagePreview(item.url,item.file.name)" in html
     assert "openImagePreview(url, filename)" in html
     assert "attachments=references.map(item=>item.filename)" in html
