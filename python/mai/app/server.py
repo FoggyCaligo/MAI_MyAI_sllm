@@ -198,9 +198,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         sentence_breaker_db_path=_db_path("SENTENCE_BREAKER_DB_PATH"),
         upload_root=os.environ.get("MAI_UPLOAD_ROOT", "./mai/mai_uploads"),
         cwd=os.environ.get("MAI_CWD") or None,
+        calendar_path=project_root / ".mai-local" / "calendar.sqlite3",
     )
     logger.info("MAI startup phase=runtime_initialization status=completed elapsed_seconds=%.3f",
                 time.monotonic() - runtime_started)
+    calendar_service = _runtime.calendar
+    owner_ids = tuple(info.db_id for info in _access_policy.owners.values())
+    for owner_id in owner_ids:
+        await asyncio.to_thread(calendar_service.refresh, owner_id)
+
     print(f"MAI local: http://{host}:{port}", flush=True)
     _hosting_provider = os.environ.get("REMOTE_HOSTING_PROVIDER", "tailscale").strip().lower()
     _hosting = create_hosting(provider=_hosting_provider, port=port)
@@ -219,10 +225,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         time.monotonic() - hosting_started)
     else:
         print("MAI remote hosting: disabled", flush=True)
+
+    async def maintain_calendar():
+        while True:
+            await asyncio.sleep(3600)
+            for owner_id in owner_ids:
+                try:
+                    await asyncio.to_thread(calendar_service.refresh, owner_id)
+                except Exception:
+                    logger.exception("Calendar maintenance failed")
+
+    calendar_maintenance = asyncio.create_task(maintain_calendar())
     idle_reaper = asyncio.create_task(_remote_idle_reaper())
     try:
         yield
     finally:
+        calendar_maintenance.cancel()
+        try:
+            await calendar_maintenance
+        except asyncio.CancelledError:
+            pass
         idle_reaper.cancel()
         try:
             await idle_reaper

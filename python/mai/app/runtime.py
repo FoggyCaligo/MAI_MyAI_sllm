@@ -39,6 +39,8 @@ from ..memory.tools import register_memory_tools
 from ..memory.working import WorkingGraph
 from ..tools.browser import BrowserSessionManager, register_browser_tools
 from ..tools.calculator import register_calculator_tools
+from ..calendar import CalendarService
+from ..tools.calendar import register_calendar_tools
 from ..tools.external import register_external_information_tools
 from ..tools.local import register_readonly_local_tools
 from ..tools.registry import ToolRegistry
@@ -84,7 +86,7 @@ MAI has two explicit execution targets for workspace-capable tools:
 - host: the MAI server PC and the default at the start of every new task.
 - client: an authenticated, connected, owner-authorized Windows/Linux worker PC.
 To work on the client, first activate switch_workspace through tool_manual, then call switch_workspace(target="client") once. After it succeeds, every subsequent workspace-capable tool call in the same task runs on the client automatically until switch_workspace(target="host") succeeds or the task ends. Do not switch before each call and do not add location arguments to individual tools. A new user task starts on host; the selection is not a conversation-wide or global preference.
-Host-only tools, including internet/web, browser, memory, restart, downloads, tool-result reads, and host control, always run on host and do not change the selected target. A failed switch preserves the prior target, and a disconnected client must fail explicitly without falling back to host. Use the selected machine's own paths and shell syntax. terminal_run defaults to Bash on Windows and Linux; request PowerShell explicitly when needed. The MAI host resolves the worker session, so never provide session IDs, credentials, pairing data, or installation arguments as tool inputs.
+Host-only tools, including calendar, internet/web, browser, memory, restart, downloads, tool-result reads, and host control, always run on host and do not change the selected target. A failed switch preserves the prior target, and a disconnected client must fail explicitly without falling back to host. Use the selected machine's own paths and shell syntax. terminal_run defaults to Bash on Windows and Linux; request PowerShell explicitly when needed. The MAI host resolves the worker session, so never provide session IDs, credentials, pairing data, or installation arguments as tool inputs.
 
 The owner may use filesystem and terminal tools on any path allowed by the MAI process operating-system account. Trial accounts may use file_write only inside their own upload directory; their local file_write cannot delete, move, or copy files. file_write creates a missing text file or replaces an existing text file. document_read reads plain text and supported structured PDF, DOCX, XLSX, CSV, and PPTX files. document_edit may perform only its explicitly supported operations on existing structured files, including supported PDF page operations; arbitrary PDF text editing is unsupported. There is no separate file_create tool. Follow each activated tool's schema and do not infer unsupported file or document operations.
 
@@ -95,6 +97,8 @@ Previous assistant messages (including your own earlier answers, reasoning, summ
 
 Pretrained knowledge supports reasoning, not factual evidence. Distinguish user-provided facts, observed evidence, derived calculations, and hypotheses. Confidence, familiarity, verifier feedback, rejected drafts, and prior assistant messages do not independently verify a claim. Verify unsupported factual claims with the appropriate tool or explicitly leave them unverified.
 Preserve original values, definitions, units, aggregation levels, time ranges, and the distinction between observations and derived calculations. Do not silently transform, round, or reconcile source values unless the user requests it or an evidenced rule requires it. Treat related metrics as distinct unless evidence establishes equivalence. Do not assert unsupported causes or reconciliations, and acknowledge unresolved uncertainty.
+
+The personal calendar is the authoritative source for schedules, appointments, shifts and availability, not chat history, memory or CSV files. When calendar tools are available, activate and actually invoke the relevant calendar tools to read or change schedules. Query the date range before stating availability; use the returned event/rule IDs rather than inventing IDs. Inspect each page if needed. Do not claim a registration, modification or cancellation succeeded without the corresponding successful tool result. Future reservations and repeating schedules have separate tools.
 
 For arithmetic that materially affects an answer, activate and use the calculator tool instead of mental arithmetic for sums, differences, percentages, returns, weighted or aggregate results, target gaps, and multi-step comparisons. Preserve the formula and source values and report the computed result.
 
@@ -150,6 +154,7 @@ class MAIRuntime:
         upload_root: str | Path = "./mai/mai_uploads",
         cwd: str | Path | None = None,
         max_inline_tool_result_chars: int | None = None,
+        calendar_path: str | Path | None = None,
     ) -> None:
         if not model.strip() and llm_backend != "lite":
             raise ValueError("model must be non-empty")
@@ -183,6 +188,7 @@ class MAIRuntime:
         self.upload_root = Path(upload_root).expanduser().resolve(strict=False)
         self.upload_root.mkdir(parents=True, exist_ok=True)
         self.memory_db_path = Path(memory_db_path).expanduser().resolve()
+        self.calendar = CalendarService(calendar_path if calendar_path is not None else self.memory_db_path.with_name('calendar.sqlite3'))
         self.graph = MemoryGraphRepository(self.memory_db_path)
         self.segmenter = SentenceBreakerSegmenter(db_path=str(sentence_breaker_db_path))
         self.concept_index = SqliteFtsConceptIndex(self.memory_db_path)
@@ -356,6 +362,7 @@ class MAIRuntime:
                 registry, workspace=workspace, browser_manager=browser_manager,
             )
             register_routed_pc_tools(registry, workspace=workspace, cwd=str(self.cwd))
+            register_calendar_tools(registry, self.calendar, owner=principal.db_id)
             register_restart_tool(registry)
             register_switch_workspace_tool(registry, workspace=workspace)
             registry.add(

@@ -13,6 +13,7 @@ def test_llamacpp_uses_main_model_only_for_vision(monkeypatch):
         "register_routed_pc_tools",
         "register_routed_service_tools",
         "register_tool_result_tools",
+        "register_calendar_tools",
     ):
         monkeypatch.setattr(runtime_module, name, lambda *args, **kwargs: None)
 
@@ -21,6 +22,7 @@ def test_llamacpp_uses_main_model_only_for_vision(monkeypatch):
     instance.llamacpp_host = "http://localhost:8080"
     instance.cwd = Path(".")
     instance.memory = object()
+    instance.calendar = object()
     instance._llamacpp_router = None
 
     principal = AccessPrincipal(user_id="owner", db_id="owner", role=AccessRole.OWNER)

@@ -3,6 +3,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+from mai.calendar import CalendarService
 from mai.app.access import AccessPrincipal, AccessRole
 from mai.app.runtime import MAIRuntime
 from mai.agent.tool_results import ToolResultStore
@@ -18,7 +19,7 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
     ]}), encoding="utf-8")
     monkeypatch.setenv("MAI_MCP_CONFIG", str(legacy))
     runtime = SimpleNamespace(
-        cwd=tmp_path, memory=object(),
+        cwd=tmp_path, memory=object(), calendar=CalendarService(tmp_path / 'calendar.sqlite3'),
         download_links=SimpleNamespace(create=lambda *a, **kw: {}),
     )
     owner = AccessPrincipal(user_id="owner", db_id="owner", role=AccessRole.OWNER)
@@ -44,6 +45,8 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
         "node_id", "keyword", "query", "limit",
     }
     assert registry.get("restart").activation_requires_invocation
+    assert registry.get("calendar_create_event").activation_requires_invocation
+    assert registry.has("calendar_list_events")
     assert registry.workspace.target == "host"
 
     output = tmp_path / "native-mount-check.txt"
@@ -72,5 +75,6 @@ def test_trial_registry_exposes_calculator_without_owner_tools(tmp_path):
     )
 
     assert registry.has("calculator")
+    assert not registry.has("calendar_list_events")
     assert not registry.has("terminal_run")
     assert not registry.has("restart")

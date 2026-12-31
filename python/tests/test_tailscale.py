@@ -82,8 +82,11 @@ def test_funnel_failure_does_not_block_local_server(monkeypatch, tmp_path, caplo
         def start(self):
             raise TailscaleFunnelError("unexpected state: NoState")
 
-    runtime = SimpleNamespace(close=lambda: None, model="test-model")
-    policy = SimpleNamespace(user_to_db_ids=lambda: {})
+    calendar_calls = []
+    runtime = SimpleNamespace(close=lambda: None, model="test-model",
+                              calendar=SimpleNamespace(refresh=calendar_calls.append))
+    policy = SimpleNamespace(user_to_db_ids=lambda: {},
+                             owners={"owner": SimpleNamespace(db_id="owner-db")})
     monkeypatch.setattr(server, "VoiceService", lambda: object())
     monkeypatch.setattr(server.AccessPolicy, "from_env_values", lambda **kwargs: policy)
     monkeypatch.setattr(server, "ChatSessionStore", lambda path: SimpleNamespace(migrate_db_id=lambda **kw: None))
@@ -106,6 +109,7 @@ def test_funnel_failure_does_not_block_local_server(monkeypatch, tmp_path, caplo
     async def check_startup():
         async with server.lifespan(server.app):
             assert server._runtime is runtime
+            assert calendar_calls == ["owner-db"]
             assert runtime_options["llm_backend"] == "llamacpp"
             assert server._hosting is None
             assert (await server.health())["tailscale_funnel"] is False
