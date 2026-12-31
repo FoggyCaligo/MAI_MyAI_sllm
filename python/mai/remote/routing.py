@@ -17,6 +17,7 @@ from mai.tools.calculator import register_calculator_tools
 from mai.tools.external import register_external_information_tools
 from mai.tools.browser import BrowserSessionManager, register_browser_tools
 from mai.tools.registry import ToolRegistry
+from mai.tools.terminal import terminal_timeout_seconds
 from mai.remote.workspace import WorkspaceContext
 
 
@@ -47,7 +48,7 @@ def _add_routed_definitions(
             response = await target.execute(
                 "native.invoke",
                 {"name": _definition.name, "arguments": kwargs, "run_id": workspace.run_id},
-                timeout=None if _definition.category == "terminal" else 600,
+                timeout=terminal_timeout_seconds() + 30 if _definition.category == "terminal" else 600,
             )
             if set(response) != {"value"}:
                 raise RemoteExecutionError(

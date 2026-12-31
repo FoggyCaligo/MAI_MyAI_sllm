@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -91,8 +92,17 @@ def _terminate_process_tree(pid: int) -> None:
     current_platform().terminate_process_tree(pid)
 
 
-async def _communicate_bounded(process: asyncio.subprocess.Process, *, limit_bytes: int) -> tuple[bytes, bytes]:
-    output = [bytearray(), bytearray()]
+TERMINAL_TIMEOUT_SECONDS = 1800
+
+def terminal_timeout_seconds() -> float:
+    timeout = float(os.environ.get("TERMINAL_TIMEOUT_SECONDS", str(TERMINAL_TIMEOUT_SECONDS)))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("TERMINAL_TIMEOUT_SECONDS must be positive and finite")
+    return timeout
+
+
+async def _communicate_bounded(process: asyncio.subprocess.Process, *, limit_bytes: int,
+                               output: list[bytearray]) -> tuple[bytes, bytes]:
     total = 0
 
     async def collect(stream: asyncio.StreamReader, destination: int) -> None:
@@ -152,20 +162,34 @@ def _decode_terminal_output(payload: bytes) -> tuple[str, str]:
 async def _run_command(command: str, cwd: Path,
                        shell: Literal["bash", "cmd", "powershell"] = "bash") -> dict[str, Any]:
     platform = current_platform()
+    timeout = terminal_timeout_seconds()
+    max_output_bytes = int(os.environ.get("TERMINAL_MAX_OUTPUT_BYTES", "1048576"))
+    if max_output_bytes < 1:
+        raise ValueError("TERMINAL_MAX_OUTPUT_BYTES must be positive")
+    output = [bytearray(), bytearray()]
     with platform.script_workspace(shell) as workspace:
         process = await platform.launch(command, cwd, shell, workspace)
 
-        max_output_bytes = int(os.environ.get("TERMINAL_MAX_OUTPUT_BYTES", "1048576"))
-        if max_output_bytes < 1:
-            raise ValueError("TERMINAL_MAX_OUTPUT_BYTES must be positive")
-        collector = asyncio.create_task(_communicate_bounded(process, limit_bytes=max_output_bytes))
+        collector = asyncio.create_task(_communicate_bounded(process, limit_bytes=max_output_bytes, output=output))
         try:
-            stdout_bytes, stderr_bytes = await collector
-        except BaseException:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(collector, timeout=timeout)
+        except BaseException as exc:
             if not collector.done():
                 collector.cancel()
                 await asyncio.gather(collector, return_exceptions=True)
             await asyncio.to_thread(platform.terminate_process_tree, process.pid)
+            if isinstance(exc, TimeoutError):
+                def partial(data: bytearray) -> str:
+                    try:
+                        return _decode_terminal_output(bytes(data))[0]
+                    except UnicodeError:
+                        return "<partial output contains undecodable bytes>"
+                raise TerminalTimeoutError("terminal command timed out", {
+                    "command": command, "cwd": str(cwd), "shell": shell,
+                    "stdout": partial(output[0]), "stderr": partial(output[1]),
+                    "returncode": process.returncode, "timed_out": True,
+                    "timeout_seconds": timeout,
+                }) from exc
             raise
 
     stdout, stdout_encoding = _decode_terminal_output(stdout_bytes)
@@ -279,7 +303,7 @@ def register_terminal_tools(
             "Prefer file_write(lifecycle=temporary) for scripts used across tool calls. "
             "Shell output files not declared are persistent and are NOT auto-deleted. "
             "On client, temporary_outputs must be relative output paths; omit cwd so the command runs inside the worker task-specific ./tmp directory. MAI sends cleanup after the final agent result; only that task directory is removed. "
-            "Nonzero exits and output limit violations fail visibly. "
+            "Nonzero exits, execution timeouts, and output limit violations fail visibly. "
             "Captured stdout/stderr use strict UTF-8-SIG decoding first, then CP949, EUC-KR, or ISO-2022-KR; "
             "the actual encoding is returned in stdout_encoding/stderr_encoding, and stderr alone does not determine success."
         ),

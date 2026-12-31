@@ -179,7 +179,7 @@ def test_terminal_run_nonzero_returncode_is_a_real_failure(tmp_path: Path) -> No
     assert Path(result["cwd"]) == tmp_path.resolve()
 
 
-def test_terminal_run_waits_without_deadline(tmp_path: Path) -> None:
+def test_terminal_run_completes_before_deadline(tmp_path: Path) -> None:
     registry = ToolRegistry()
     register_terminal_tools(registry, cwd=tmp_path)
     command = f'"{sys.executable}" -c "import time; time.sleep(0.05); print(42)"'
@@ -190,6 +190,17 @@ def test_terminal_run_waits_without_deadline(tmp_path: Path) -> None:
     assert "42" in result["stdout"]
     assert result["timed_out"] is False
 
+
+def test_terminal_run_times_out_and_terminates_child(tmp_path: Path, monkeypatch) -> None:
+    from mai.tools.terminal import TerminalTimeoutError
+    monkeypatch.setenv("TERMINAL_TIMEOUT_SECONDS", "1")
+    registry = ToolRegistry()
+    register_terminal_tools(registry, cwd=tmp_path)
+    command = f'"{sys.executable}" -c "import time; time.sleep(10)"'
+    with pytest.raises(TerminalTimeoutError) as exc_info:
+        run(registry.invoke(NativeToolCall(name="terminal_run", arguments={"command": command})))
+    assert exc_info.value.result["timed_out"] is True
+    assert exc_info.value.result["timeout_seconds"] == 1
 
 def test_terminal_run_refuses_missing_cwd(tmp_path: Path) -> None:
     registry = ToolRegistry()

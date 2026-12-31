@@ -24,7 +24,7 @@
 | [원격 PC 연결](remote-tool-connection.md) | `mai/remote/routing.py`, `agent_client.py` | 원격 도구, 인코딩, 전송·실행 한도 분리 |
 | [원격 Native 워커](remote-native-worker.md) | `mai/remote/python_worker.py` | 실제 워커 등록 배수, 동일 도구 재사용 |
 | [원격 웹 공개](remote-hosting.md) | `mai/hosting/`, `server.py` | GAIA 시험 서버 비공개 설정과 원격 PC 도구 구분 |
-| [도구 타임아웃](host-tool-timeouts.md) | `mai/remote/session.py`, `mai/tools/`, `settings.yaml` | 모델 500초, 로컬/원격 terminal 실행 제한 없음, 일반 원격 전송 600초 |
+| [도구 타임아웃](host-tool-timeouts.md) | `mai/remote/session.py`, `mai/tools/`, `settings.yaml` | 모델 500초, 로컬/원격 terminal 실행 1,800초, 일반 원격 전송 600초 |
 | [GGUF 모델 선택](llamacpp-gguf-model-selection.md) | `portable/llamacpp_model_catalog.py`, `mai/llm/` | 모델 전환·요청 한도, 기본 검증 상태 |
 | [llama.cpp 보존](llamacpp-portability.md) | Portable 실행기, GGUF 카탈로그 | 경로 전환과 남아 있는 기존 Git 추적 데이터 |
 | [모델 타임아웃 진단](llamacpp-timeout-diagnostics.md) | `mai/llm/llamacpp.py`, `mai/llm/models.py` | 500초는 개별 모델 호출의 제한 |

@@ -25,7 +25,7 @@ REMOTE_TOOL_TIMEOUT_MULTIPLIER = 2
 
 def build_registry(*, cwd: str | Path | None = None) -> ToolRegistry:
     registry = ToolRegistry()
-    # Terminal commands have no execution deadline; other tools retain their configured limits.
+    # Terminal commands enforce their own deadline; other tools retain their configured limits.
     register_local_pc_tools(
         registry, cwd=cwd or os.getcwd(),
         filesystem_timeout_seconds=120,

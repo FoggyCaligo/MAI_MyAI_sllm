@@ -72,14 +72,17 @@ def test_remote_pc_limits_double_current_local(tmp_path):
     assert worker.get("terminal_run").timeout_seconds is None
 
 
-def test_terminal_has_no_execution_budget_on_host_or_worker(tmp_path, monkeypatch):
+def test_terminal_has_handler_owned_execution_budget_on_host_or_worker(tmp_path, monkeypatch):
     from mai.tools import terminal
     captured = []
     async def fake_terminal_run(**kwargs):
         captured.append(kwargs)
         return {"ok": True}
     monkeypatch.setattr(terminal, "terminal_run", fake_terminal_run)
+    monkeypatch.delenv("TERMINAL_TIMEOUT_SECONDS", raising=False)
+    assert terminal.terminal_timeout_seconds() == 1800
     monkeypatch.setenv("TERMINAL_TIMEOUT_SECONDS", "73")
+    assert terminal.terminal_timeout_seconds() == 73
     host = ToolRegistry()
     register_routed_pc_tools(host, workspace=WorkspaceContext(owner_id="owner"), cwd=str(tmp_path))
     worker = build_registry(cwd=tmp_path)
