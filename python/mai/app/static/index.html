@@ -124,8 +124,8 @@
     #upload-btn:hover { color:var(--text); border-color:var(--accent-dim); }
     #upload-btn.busy { opacity:.45; pointer-events:none; }
     #file-input { display:none; }
-    #msg-input { -webkit-user-modify:read-write; flex:1; min-height:24px; max-height:150px; resize:none; border:none; outline:none; background:transparent; color:var(--text); font:14px/1.5 var(--font); }
-    #msg-input::placeholder { color:var(--text-dim); }
+    #msg-input { -webkit-user-modify:read-write; flex:1; min-width:0; min-height:24px; max-height:150px; overflow-y:auto; white-space:pre-wrap; overflow-wrap:anywhere; border:none; outline:none; background:transparent; color:var(--text); font:14px/1.5 var(--font); }
+    #msg-input[data-empty="true"]::before { content:attr(data-placeholder); color:var(--text-dim); pointer-events:none; position:absolute; }
     #send-btn { border:none; border-radius:8px; padding:0; background:var(--accent); color:#fff; font-size:13px; font-weight:600; cursor:pointer; flex-shrink:0; }
     #send-btn:hover { background:#9585ff; } #send-btn:disabled { opacity:.4; cursor:default; }
     #send-btn.stop-mode { background:#26171c; color:var(--danger); }
@@ -212,7 +212,7 @@
       <div id="clipboard-previews" aria-label="Attachment previews"></div>
       <div id="input-row">
         <label id="upload-btn" title="Attach file" aria-label="Attach file"><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><input id="file-input" type="file" multiple aria-label="Attach file" /></label>
-        <textarea id="msg-input" rows="1" placeholder="Message..." aria-label="Message"></textarea>
+        <div id="msg-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="Message..." data-empty="true"></div>
         <button id="mic-btn" type="button" title="Start listening" aria-label="Start listening" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg></button>
         <button id="tts-toggle-btn" class="muted" type="button" title="Enable voice output" aria-label="Enable voice output" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/><path class="mute-line" d="M3 3 21 21"/></svg></button>
         
@@ -438,7 +438,7 @@
       scrollToMessageOffset(rendered[previous.index].row,previous.offset);
     }
   }
-  function syncSendButton(){const hasMessage=Boolean($input.value.trim()) || clipboardImages.length > 0;const stopping=Boolean(activeChat&&!hasMessage);setMaiIconButton($send,stopping?'square':'send',stopping?'Stop':'Send');$send.classList.toggle('stop-mode',stopping);$send.disabled=!activeChat&&!hasMessage;}
+  function syncSendButton(){$input.dataset.empty=String(!$input.innerText.trim());const hasMessage=Boolean($input.innerText.trim()) || clipboardImages.length > 0;const stopping=Boolean(activeChat&&!hasMessage);setMaiIconButton($send,stopping?'square':'send',stopping?'Stop':'Send');$send.classList.toggle('stop-mode',stopping);$send.disabled=!activeChat&&!hasMessage;}
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
   function renderInline(value) {
     const source=String(value), out=[];
@@ -826,19 +826,41 @@
       .filter(file=>file&&(file.type.startsWith('image/')||imageType(file)));
     return items.length?items:Array.from(data?.files||[]).filter(file=>file.type.startsWith('image/')||imageType(file));
   }
-  function attachPastedImages(event,data){
-    const files=clipboardImageFiles(data);
-    if(!files.length||!event.cancelable)return;
-    event.preventDefault();
-    const text=data?.getData('text/plain');
-    if(text){$input.setRangeText(text,$input.selectionStart,$input.selectionEnd,'end');$input.dispatchEvent(new Event('input'));}
-    enqueueImages(files);
+  function insertComposerText(text){
+    if(!text)return;
+    const selection=window.getSelection();
+    if(!selection)return;
+    let range=selection.rangeCount?selection.getRangeAt(0):null;
+    if(!range||!$input.contains(range.commonAncestorContainer)){
+      range=document.createRange();
+      range.selectNodeContents($input);
+      range.collapse(false);
+    }
+    range.deleteContents();
+    const node=document.createTextNode(text);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    $input.dispatchEvent(new Event('input',{bubbles:true}));
   }
-  // Native clipboard and Android IME media insertion share the attachment path.
-  $input.addEventListener('paste',event=>attachPastedImages(event,event.clipboardData));
+  function handleComposerPaste(event,data){
+    if(!data||!event.cancelable)return;
+    const files=clipboardImageFiles(data);
+    const text=data.getData('text/plain');
+    // Never let the browser insert clipboard HTML or external image URLs.
+    event.preventDefault();
+    if(text)insertComposerText(text);
+    if(files.length)enqueueImages(files);
+  }
+  // The rich editor advertises image input to Android IMEs; pasted files
+  // become separate attachments and all ordinary text remains plain text.
+  $input.addEventListener('paste',event=>handleComposerPaste(event,event.clipboardData));
   $input.addEventListener('beforeinput',event=>{
-    if(event.inputType==='insertFromPaste')attachPastedImages(event,event.dataTransfer);
+    if(event.inputType==='insertFromPaste')handleComposerPaste(event,event.dataTransfer);
   });
+  $input.addEventListener('drop',event=>handleComposerPaste(event,event.dataTransfer));
   document.addEventListener('mai:session-ended',clearDraftImages);
   async function uploadClipboardImages() {
     const references = [];
@@ -881,7 +903,7 @@
         if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}
         if(!res.ok)throw new Error(data.detail||'Upload failed');
         const reference='Uploaded file: '+data.path;
-        $input.value=[$input.value.trim(),reference].filter(Boolean).join('\n');
+        $input.innerText=[$input.innerText.trim(),reference].filter(Boolean).join('\n');
         $input.dispatchEvent(new Event('input'));
         $uploadStatus.textContent='Uploaded: '+data.filename+' ('+data.bytes+' bytes)';
       }
@@ -889,7 +911,7 @@
     }catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent='Upload failed: '+err.message;}
     finally{uploadingFiles=false;$uploadBtn.classList.remove('busy');syncSendButton();}
   });
-  $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.value.trim();if(uploadingClipboardImages||uploadingFiles||switchingModel)return;let attachments=[];if(!message && clipboardImages.length === 0){
+  $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.innerText.trim();if(uploadingClipboardImages||uploadingFiles||switchingModel)return;let attachments=[];if(!message && clipboardImages.length === 0){
     if(activeChat){
       if(replacingChat)return;
       replacingChat=true;
@@ -941,8 +963,8 @@
       uploadingClipboardImages = false;
     }
   }
-  addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
-  $input.addEventListener('input',()=>{$input.style.height='auto';$input.style.height=`${Math.min($input.scrollHeight,150)}px`;syncSendButton();});
+  addMessage('user',message,attachments);$input.innerText='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
+  $input.addEventListener('input',syncSendButton);
   $input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$form.requestSubmit();}});
   syncSendButton();
   restoreSession();

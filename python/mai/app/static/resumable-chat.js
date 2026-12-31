@@ -244,7 +244,7 @@
       return;
     }
 
-    const hasMessage = Boolean(input.value.trim()) || Boolean(document.getElementById('clipboard-previews')?.children.length);
+    const hasMessage = Boolean(input.innerText.trim()) || Boolean(document.getElementById('clipboard-previews')?.children.length);
     if (typeof setMaiIconButton === 'function') setMaiIconButton(sendButton, hasMessage ? 'send' : 'square', hasMessage ? 'Send' : 'Stop');
     sendButton.classList.toggle('stop-mode', !hasMessage);
     sendButton.disabled = false;

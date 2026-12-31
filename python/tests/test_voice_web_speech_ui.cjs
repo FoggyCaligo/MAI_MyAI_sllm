@@ -14,7 +14,7 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   let sent = 0;
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
-      value: '', disabled: false, hidden: false, textContent: '', handlers: {},
+      value: '', innerText: '', disabled: false, hidden: false, textContent: '', handlers: {},
       classList: {toggle() {}, contains() {return false;}},
       setAttribute() {}, dispatchEvent() {},
       addEventListener(name, callback) {this.handlers[name] = callback;},
@@ -89,13 +89,13 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static'
   assert.equal(element('voice-enroll-btn').textContent, 'Enroll voice');
   assert.deepEqual(requests, ['/voice/config']);
   const submitVoiceTurn = () => {
-    element('msg-input').value = '';
+    element('msg-input').innerText = '';
     const recognition = recognitions.at(-1);
     recognition.onresult({resultIndex: 0, results: [{isFinal: true, 0: {transcript: '안녕하세요'}}]});
     recognition.onend();
   };
   submitVoiceTurn();
-  assert.equal(element('msg-input').value, '안녕하세요');
+  assert.equal(element('msg-input').innerText, '안녕하세요');
   assert.equal(sent, 1);
 
   completeAnswer();

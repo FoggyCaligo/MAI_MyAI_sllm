@@ -80,7 +80,7 @@ def test_chat_request_has_structured_image_attachments():
 def test_composer_uses_structured_images_for_file_picker_and_clipboard():
     html = (Path(__file__).resolve().parents[1] / "mai/app/static/index.html").read_text(encoding="utf-8")
     import re
-    assert "required" not in re.search(r'<textarea id="msg-input"[^>]+>', html).group()
+    assert 'contenteditable="true"' in re.search(r'<div id="msg-input"[^>]+>', html).group()
     assert "multiple" in re.search(r'<input id="file-input"[^>]+>', html).group()
     assert "enqueueImages(images)" in html
     assert "enqueueImages(files)" in html
@@ -88,8 +88,8 @@ def test_composer_uses_structured_images_for_file_picker_and_clipboard():
     assert "paste-image-btn" not in html
     assert "navigator.clipboard.read()" not in html
     assert "-webkit-user-modify:read-write" in html
-    assert "attachPastedImages(event,event.clipboardData)" in html
-    assert "attachPastedImages(event,event.dataTransfer)" in html
+    assert "handleComposerPaste(event,event.clipboardData)" in html
+    assert "handleComposerPaste(event,event.dataTransfer)" in html
     assert "event.inputType==='insertFromPaste'" in html
     assert "!event.isComposing" in html
     assert "openImagePreview(item.url,item.file.name)" in html
@@ -97,3 +97,6 @@ def test_composer_uses_structured_images_for_file_picker_and_clipboard():
     assert "attachments=references.map(item=>item.filename)" in html
     assert "if(!message)message=" in html
     assert "pendingUploadedImages" not in html
+    assert "insertComposerText(text)" in html
+    assert "document.createTextNode(text)" in html
+    assert "$input.innerText.trim()" in html

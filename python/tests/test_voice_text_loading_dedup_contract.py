@@ -9,7 +9,7 @@ UI = (ROOT / "mai/app/static/index.html").read_text(encoding="utf-8")
 
 
 def test_voice_recognition_only_submits_the_standard_text_form():
-    assert "input.value = recognized.trim();" in VOICE
+    assert "input.innerText = recognized.trim();" in VOICE
     assert "input.dispatchEvent(new Event('input'));" in VOICE
     assert "form.requestSubmit(send);" in VOICE
     assert "'/chat/jobs'" not in VOICE

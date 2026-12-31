@@ -11,7 +11,7 @@ async function run() {
   let sent = 0;
   function element(id) {
     if (!nodes.has(id)) nodes.set(id, {
-      value: '', disabled: false, textContent: '', handlers: {},
+      value: '', innerText: '', disabled: false, textContent: '', handlers: {},
       classList: {toggle() {}, contains() {return false;}},
       setAttribute() {}, dispatchEvent() {},
       addEventListener(name, fn) {this.handlers[name] = fn;},
@@ -56,7 +56,7 @@ async function run() {
   await flush();
   assert.equal(calls.filter(path => path === '/voice/transcribe').length, 1);
   assert.equal(sent, 1);
-  assert.equal(element('msg-input').value, '응');
+  assert.equal(element('msg-input').innerText, '응');
 }
 
 (async () => {

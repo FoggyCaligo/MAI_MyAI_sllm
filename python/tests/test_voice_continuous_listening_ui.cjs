@@ -26,7 +26,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
   const elt = id => {
     if (!nodes.has(id)) {
       nodes.set(id, {
-        value: '', disabled: false, textContent: '', handlers: {}, attrs: {},
+        value: '', innerText: '', disabled: false, textContent: '', handlers: {}, attrs: {},
         classList: {
           active: false,
           toggle(key, on) { if (key === 'active') this.active = on; },
@@ -202,7 +202,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     await flush();
     assert.equal(sent, 1);
     assert.equal(microphoneStarts, 1, 'Web Speech opens an enrolled-speaker monitor after submitting');
-    elt('msg-input').value = '';
+    elt('msg-input').innerText = '';
     sandbox.document.hidden = true;
     listeners.visibilitychange();
     assert.equal(elt('mic-btn').classList.active, true);
@@ -222,7 +222,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(sent, 2);
     assert.equal(microphoneStarts, 3);
     assert.deepEqual(recordingLengths, [3 * sampleRate]);
-    elt('msg-input').value = '';
+    elt('msg-input').innerText = '';
     listeners['mai:answer-complete']({detail: {text: '새 답변'}});
     utterances.at(-1).onend();
     await flush();
@@ -273,7 +273,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     await feedSeconds(contexts[0], 6);
     assert.equal(sent, 1);
     assert.equal(microphoneStarts, 2, 'Resume recording before the agent answers');
-    elt('msg-input').value = '';
+    elt('msg-input').innerText = '';
     listeners['mai:answer-complete']({detail: {text: '긴 답변'}});
     assert.equal(utterances.length, 1);
     const before = cancelledSpeech;
@@ -290,11 +290,11 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     assert.equal(sent, 2, 'Verified voice can replace a busy chat via its normal form');
     assert.deepEqual(recordingLengths, [3 * sampleRate, 3 * sampleRate]);
     assert.equal(microphoneStarts, 3);
-    elt('msg-input').value = '보존해야 할 작성 중인 메시지';
+    elt('msg-input').innerText = '보존해야 할 작성 중인 메시지';
     await feedSeconds(contexts[2], 3, true);
     await feedSeconds(contexts[2], 6);
     assert.equal(sent, 2, 'An existing draft must not be overwritten');
-    assert.equal(elt('msg-input').value, '보존해야 할 작성 중인 메시지');
+    assert.equal(elt('msg-input').innerText, '보존해야 할 작성 중인 메시지');
     elt('mic-btn').handlers.click();
     return;
   }
@@ -338,7 +338,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     await feedSeconds(context, 2);
     assert.equal(sent, 1);
     assert.deepEqual(recordingLengths, [120, 120, 5].map(seconds => seconds * sampleRate));
-    assert.equal(elt('msg-input').value, '구간 1 구간 2 구간 3');
+    assert.equal(elt('msg-input').innerText, '구간 1 구간 2 구간 3');
   } else {
     feed(contexts[0], 0.1, true);
     feed(contexts[0], 6.9);
@@ -354,7 +354,7 @@ async function scenario({emptyFirst = false, longSpeech = false, failSecond = fa
     await flush();
     assert.equal(transcribed, 2);
     assert.equal(sent, 1);
-    assert.equal(elt('msg-input').value, '인식 성공');
+    assert.equal(elt('msg-input').innerText, '인식 성공');
     listeners['mai:answer-complete']({detail: {text: '반가워요'}});
     await flush();
     assert.equal(microphoneStarts, 3, 'Unavailable TTS must resume local capture');
