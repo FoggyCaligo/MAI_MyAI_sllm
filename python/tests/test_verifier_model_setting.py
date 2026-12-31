@@ -16,6 +16,7 @@ def test_production_verifies_with_the_selected_main_model(
     tmp_path, monkeypatch, selected_model,
 ):
     monkeypatch.setenv("MAI_ANSWER_QUALITY_REVIEW", "false")
+    monkeypatch.setenv("MAI_MEMORY_MODEL", "same_as_main")
     monkeypatch.setattr(
         runtime_module, "SentenceBreakerSegmenter",
         lambda **kwargs: SimpleNamespace(close=lambda: None),

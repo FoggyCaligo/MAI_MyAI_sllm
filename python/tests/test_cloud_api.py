@@ -361,3 +361,53 @@ def test_cloud_usage_log_distinguishes_memory_and_main(monkeypatch, caplog):
     for purpose in ("main", "memory", "verifier"):
         assert f"purpose={purpose} model=openrouter:vendor/small" in caplog.text
     assert "input_tokens=42 output_tokens=5 total_tokens=47 cost=0.001" in caplog.text
+
+def test_openrouter_catalog_detects_image_capability_for_explicit_allowlist(monkeypatch):
+    import asyncio
+    import httpx
+    from mai.llm import cloud_api
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-vision")
+    monkeypatch.setenv("MAI_OPENROUTER_MODELS", "vendor/vision,vendor/text")
+    monkeypatch.setattr(cloud_api, "_openrouter_catalog_key", None)
+    monkeypatch.setattr(cloud_api, "_openrouter_catalog_vision_ids", frozenset())
+    calls = []
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def get(self, endpoint, **kwargs):
+            calls.append(endpoint)
+            return httpx.Response(200, request=httpx.Request("GET", endpoint), json={"data": [
+                {"id": "vendor/vision", "architecture": {"input_modalities": ["text", "image"]}},
+                {"id": "vendor/text", "architecture": {"input_modalities": ["text"]}},
+                {"id": "vendor/not-allowed", "architecture": {"input_modalities": ["image"]}},
+            ]})
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    async def check():
+        assert await cloud_api.openrouter_supports_vision("openrouter:vendor/vision")
+        assert not await cloud_api.openrouter_supports_vision("openrouter:vendor/text")
+        assert not await cloud_api.openrouter_supports_vision("openrouter:vendor/not-allowed")
+    asyncio.run(check())
+    assert len(calls) == 1
+
+
+def test_memory_tier_override_does_not_change_main_tier(monkeypatch):
+    import asyncio
+    import httpx
+    from mai.llm import cloud_api
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
+    monkeypatch.setenv("OPENROUTER_SERVICE_TIER", "flex")
+    monkeypatch.setenv("MAI_MEMORY_SERVICE_TIER", "default")
+    calls = []
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, endpoint, json, headers):
+            calls.append(json["service_tier"])
+            return httpx.Response(200, request=httpx.Request("POST", endpoint), json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(cloud_api.httpx, "AsyncClient", Client)
+    adapter = CloudAPIAdapter("openrouter", ModelConfig(model="vendor/model"))
+    asyncio.run(adapter.chat(ChatRequest(messages=(), purpose="memory")))
+    asyncio.run(adapter.chat(ChatRequest(messages=())))
+    assert calls == ["default", "flex"]

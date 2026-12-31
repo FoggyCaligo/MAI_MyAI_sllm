@@ -109,7 +109,9 @@
     #upload-status.failed { color:var(--danger); }
     #clipboard-previews { display:flex; flex-wrap:wrap; gap:8px; margin:0 3px 8px; }
     .clipboard-preview { position:relative; border:1px solid var(--border); border-radius:8px; padding:5px; background:var(--surface); }
-    .clipboard-preview img { display:block; width:90px; height:72px; object-fit:contain; }
+    .clipboard-preview img { display:block; width:90px; height:72px; object-fit:contain; cursor:zoom-in; }
+    #paste-image-btn { width:31px;height:31px;flex-shrink:0;background:transparent;color:var(--text-dim);border:1px solid var(--border);border-radius:8px;cursor:pointer; }
+    #paste-image-btn[hidden] { display:none; }
     .message-images { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
     .message-image { border:1px solid var(--border); background:var(--surface); border-radius:9px; padding:4px; cursor:zoom-in; }
     .message-image img { display:block; max-width:210px; max-height:160px; object-fit:contain; }
@@ -211,8 +213,9 @@
       <div id="upload-status" role="status" aria-live="polite"></div>
       <div id="clipboard-previews" aria-label="Attachment previews"></div>
       <div id="input-row">
-        <label id="upload-btn" title="Attach file" aria-label="Attach file"><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><input id="file-input" type="file" aria-label="Attach file" /></label>
-        <textarea id="msg-input" rows="1" placeholder="Message..." aria-label="Message" required></textarea>
+        <label id="upload-btn" title="Attach file" aria-label="Attach file"><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><input id="file-input" type="file" multiple aria-label="Attach file" /></label>
+        <button id="paste-image-btn" type="button" title="Paste image" aria-label="Paste image" hidden>📋</button>
+        <textarea id="msg-input" rows="1" placeholder="Message..." aria-label="Message"></textarea>
         <button id="mic-btn" type="button" title="Start listening" aria-label="Start listening" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg></button>
         <button id="tts-toggle-btn" class="muted" type="button" title="Enable voice output" aria-label="Enable voice output" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/><path class="mute-line" d="M3 3 21 21"/></svg></button>
         
@@ -532,10 +535,15 @@
       image.src = url;
       image.alt = filename;
       button.appendChild(image);
-      button.addEventListener('click', () => {
+      button.addEventListener('click', () => openImagePreview(url, filename));
+      gallery.appendChild(button);
+    }
+  }
+  function openImagePreview(url, filename) {
         const dialog = document.createElement('dialog');
         dialog.className = 'image-preview-dialog';
         const close = document.createElement('button');
+        close.type='button';
         setMaiIconButton(close,'x','Close');
         close.addEventListener('click', () => dialog.close());
         const full = document.createElement('img');
@@ -544,10 +552,8 @@
         dialog.append(close, full);
         dialog.addEventListener('close', () => dialog.remove());
         document.body.appendChild(dialog);
+        dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});
         dialog.showModal();
-      });
-      gallery.appendChild(button);
-    }
   }
   function setMessageTime(rendered, createdAt=null) {
     if (!rendered?.wrap) return;
@@ -763,8 +769,33 @@
   });
   const $clipboardPreviews = document.getElementById('clipboard-previews');
   const clipboardImages = [];
-  const pendingUploadedImages = [];
   let uploadingClipboardImages = false;
+  let uploadingFiles = false;
+  const imageExtensions={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'};
+  function imageType(file){
+    if(imageExtensions[file.type])return file.type;
+    if(file.type&&file.type!=='application/octet-stream')return null;
+    const ext=file.name.split('.').pop().toLowerCase();
+    return Object.keys(imageExtensions).find(type=>imageExtensions[type]===ext||(type==='image/jpeg'&&ext==='jpeg'))||null;
+  }
+  function enqueueImages(files){
+    if(uploadingClipboardImages)return;
+    for(const file of files){
+      const type=imageType(file);
+      if(!type||file.size>20*1024*1024){
+        $uploadStatus.classList.add('failed');
+        $uploadStatus.textContent='Unsupported image or exceeds 20 MiB: '+file.name;
+        continue;
+      }
+      clipboardImages.push({file,type,url:URL.createObjectURL(file)});
+    }
+    refreshClipboardPreviews();
+  }
+  function clearDraftImages(){
+    clipboardImages.forEach(item=>URL.revokeObjectURL(item.url));
+    clipboardImages.length=0;
+    refreshClipboardPreviews();
+  }
   function refreshClipboardPreviews() {
     $clipboardPreviews.replaceChildren();
     clipboardImages.forEach((item, index) => {
@@ -773,11 +804,15 @@
       const img = document.createElement('img');
       img.src = item.url;
       img.alt = item.file.name;
+      img.tabIndex=0;
+      img.addEventListener("click",()=>openImagePreview(item.url,item.file.name));
+      img.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();openImagePreview(item.url,item.file.name);}});
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.textContent = '×';
       remove.setAttribute('aria-label', 'Remove attached image');
       remove.addEventListener('click', () => {
+        if(uploadingClipboardImages)return;
         URL.revokeObjectURL(item.url);
         clipboardImages.splice(index, 1);
         refreshClipboardPreviews();
@@ -787,30 +822,86 @@
     });
     syncSendButton();
   }
-  $input.addEventListener('paste', event => {
-    const files = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith('image/'));
-    if (!files.length) return;
+  function clipboardImageFiles(data){
+    const items=Array.from(data?.items||[]).filter(item=>item.kind==='file'&&item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);
+    return items.length?items:Array.from(data?.files||[]).filter(file=>file.type.startsWith('image/')||imageType(file));
+  }
+  $input.addEventListener('paste',event=>{
+    const files=clipboardImageFiles(event.clipboardData);
+    if(!files.length)return;
     event.preventDefault();
-    files.forEach(file => clipboardImages.push({file, url: URL.createObjectURL(file)}));
-    refreshClipboardPreviews();
+    const text=event.clipboardData?.getData('text/plain');
+    if(text){$input.setRangeText(text,$input.selectionStart,$input.selectionEnd,'end');$input.dispatchEvent(new Event('input'));}
+    enqueueImages(files);
   });
+  const pasteImageButton=document.getElementById('paste-image-btn');
+  if(navigator.clipboard&&typeof navigator.clipboard.read==='function'){
+    pasteImageButton.hidden=false;
+    pasteImageButton.addEventListener('click',async()=>{
+      try{
+        const token=state.token;
+        const files=[];
+        for(const item of await navigator.clipboard.read()){
+          const type=item.types.find(type=>imageExtensions[type]);
+          if(type)files.push(new File([await item.getType(type)],'clipboard.'+imageExtensions[type],{type}));
+        }
+        if(token!==state.token)return;
+        if(!files.length)throw new Error('No supported clipboard image. Use the file picker.');
+        enqueueImages(files);
+      }catch(error){$uploadStatus.classList.add('failed');$uploadStatus.textContent='Clipboard: '+error.message;}
+    });
+  }
+  document.addEventListener('mai:session-ended',clearDraftImages);
   async function uploadClipboardImages() {
     const references = [];
-    for (const item of clipboardImages) {
-      const extension = item.file.type.split('/')[1];
+    const uploadToken=state.token;
+    for (const item of [...clipboardImages]) {
+      if(uploadToken!==state.token)throw new Error('Session changed');
+      const extension = imageExtensions[item.type];
       if (!extension) throw new Error('Unknown image format.');
       const name = `clipboard-${crypto.randomUUID()}.${extension}`;
       const body = new FormData();
       body.append('file', item.file, name);
       const response = await fetch('/upload', {method:'POST',headers:authHeaders(),body});
       const data = await response.json();
+      if(uploadToken!==state.token)throw new Error('Session changed');
+      if(isMaiAuthInvalid(response)){showLogin(data.detail||'Session expired');throw new Error('Session expired');}
       if (!response.ok) throw new Error(data.detail || 'Image upload failed');
-      references.push({reference:`Uploaded file: ${data.path}`, filename:data.filename});
+      references.push({filename:data.filename});
     }
     return references;
   }
-  $fileInput.addEventListener('change',async()=>{const file=$fileInput.files?.[0];if(!file)return;$uploadBtn.classList.add('busy');$uploadStatus.classList.remove('failed');$uploadStatus.textContent=`Uploading: ${file.name}`;try{const body=new FormData();body.append('file',file,file.name);const res=await fetch('/upload',{method:'POST',headers:authHeaders(),body});const data=await res.json();if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok)throw new Error(data.detail||'Upload failed');const reference=`Uploaded file: ${data.path}`;if(file.type.startsWith('image/'))pendingUploadedImages.push(data.filename);$input.value=$input.value.trim()?`${$input.value.trim()}\n${reference}`:reference;$input.dispatchEvent(new Event('input'));$uploadStatus.textContent=`Uploaded: ${data.filename} (${data.bytes} bytes)`;$input.focus();}catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent=`Upload failed: ${err.message}`;}finally{$fileInput.value='';$uploadBtn.classList.remove('busy');}});
-  $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.value.trim();if(uploadingClipboardImages||switchingModel)return;if(!message && clipboardImages.length === 0){
+  $fileInput.addEventListener('change',async()=>{
+    const files=Array.from($fileInput.files||[]);
+    $fileInput.value='';
+    if(!files.length||uploadingClipboardImages||uploadingFiles)return;
+    const images=files.filter(file=>file.type.startsWith('image/')||imageType(file));
+    enqueueImages(images);
+    const otherFiles=files.filter(file=>!images.includes(file));
+    if(!otherFiles.length){$input.focus();return;}
+    uploadingFiles=true;
+    const uploadToken=state.token;
+    $uploadBtn.classList.add('busy');
+    try{
+      for(const file of otherFiles){
+        if(uploadToken!==state.token)return;
+        $uploadStatus.classList.remove('failed');$uploadStatus.textContent='Uploading: '+file.name;
+        const body=new FormData();body.append('file',file,file.name);
+        const res=await fetch('/upload',{method:'POST',headers:authHeaders(),body});
+        const data=await res.json();
+        if(uploadToken!==state.token)return;
+        if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}
+        if(!res.ok)throw new Error(data.detail||'Upload failed');
+        const reference='Uploaded file: '+data.path;
+        $input.value=[$input.value.trim(),reference].filter(Boolean).join('\n');
+        $input.dispatchEvent(new Event('input'));
+        $uploadStatus.textContent='Uploaded: '+data.filename+' ('+data.bytes+' bytes)';
+      }
+      $input.focus();
+    }catch(err){$uploadStatus.classList.add('failed');$uploadStatus.textContent='Upload failed: '+err.message;}
+    finally{uploadingFiles=false;$uploadBtn.classList.remove('busy');syncSendButton();}
+  });
+  $form.addEventListener('submit',async event=>{event.preventDefault();let message=$input.value.trim();if(uploadingClipboardImages||uploadingFiles||switchingModel)return;let attachments=[];if(!message && clipboardImages.length === 0){
     if(activeChat){
       if(replacingChat)return;
       replacingChat=true;
@@ -851,11 +942,9 @@
     $uploadStatus.classList.remove('failed');
     try {
       const references = await uploadClipboardImages();
-      message = [message, ...references.map(item=>item.reference)].filter(Boolean).join('\n');
-       pendingUploadedImages.push(...references.map(item=>item.filename));
-      clipboardImages.forEach(item => URL.revokeObjectURL(item.url));
-      clipboardImages.length = 0;
-      refreshClipboardPreviews();
+      attachments=references.map(item=>item.filename);
+      if(!message)message='첨부 이미지를 확인해 줘.';
+      clearDraftImages();
     } catch (err) {
       $uploadStatus.classList.add('failed');
       $uploadStatus.textContent = `Image upload failed: ${err.message}`;
@@ -864,7 +953,7 @@
       uploadingClipboardImages = false;
     }
   }
-  const attachments=pendingUploadedImages.splice(0);addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
+  addMessage('user',message,attachments);$input.value='';$input.style.height='auto';$uploadStatus.textContent='';$uploadStatus.classList.remove('failed');const pending=addThinking();const controller=new AbortController();const runId=++chatRunSerial;activeChat={id:runId,controller,pending};syncSendButton();try{const res=await fetch('/chat',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({message,session_id:state.sessionId,model:$model.value||null,remote_session_id:remoteSession?.id||null,attachments,verify:document.getElementById('verify-toggle').checked}),signal:controller.signal});const data=await res.json();if(activeChat?.id!==runId)return;if(isMaiAuthInvalid(res)){showLogin(data.detail||'Session expired');return;}if(!res.ok){pending.bubble.classList.add('error');const prefix=data.error_type?`${data.error_type}: `:'';if (typeof data.unverified_answer === 'string') renderUnverifiedAnswer(pending.bubble, data); else pending.bubble.textContent=`Error: ${prefix}${data.detail||JSON.stringify(data)}`;renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,Array.isArray(data.tools)?data.tools:[],data.model_rounds??0,data.model||$model.value||'unknown');scrollToAnswerStart(pending);return;}pending.bubble.innerHTML=renderMarkdown(data.answer);pending.finalized=true;setMessageTime(pending);document.dispatchEvent(new CustomEvent('mai:answer-complete',{detail:{text:data.answer}}));renderVerificationRejections(pending.wrap,data.verification_rejections);renderToolLog(pending.wrap,data.tools,data.model_rounds,data.model);scrollToAnswerStart(pending);}catch(err){if(err.name==='AbortError'){if(!pending.finalized)markInterrupted(pending);return;}if(activeChat?.id!==runId)return;pending.bubble.classList.add('error');pending.bubble.textContent=`Error: ${err.message}`;scrollToAnswerStart(pending);}finally{if(activeChat?.id===runId)activeChat=null;syncSendButton();$input.focus({preventScroll:true});}});
   $input.addEventListener('input',()=>{$input.style.height='auto';$input.style.height=`${Math.min($input.scrollHeight,150)}px`;syncSendButton();});
   $input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();$form.requestSubmit();}});
   syncSendButton();

@@ -1,4 +1,4 @@
-"""Prepare validated uploaded images for the main model; llama.cpp never uses image tool fallback."""
+"""Prepare validated uploaded images for vision-capable main models without tool fallback."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -14,7 +14,7 @@ async def prepare_main_image_input(
     *, prompt: str, attachments: Sequence[str], principal: Any,
     upload_root: str | Path, model: str, supports_vision: bool,
 ) -> tuple[str, tuple[bytes, ...]]:
-    """Use only configured llama.cpp Main vision; never invent image observations."""
+    """Use the selected main model capability; never invent image observations."""
     if not attachments:
         return prompt, ()
     directory = principal_upload_directory(upload_root, principal).resolve()

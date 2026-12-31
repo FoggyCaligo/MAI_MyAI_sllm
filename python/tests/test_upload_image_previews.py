@@ -76,3 +76,18 @@ def test_chat_request_has_structured_image_attachments():
     request = server.ChatRequest(message="Analyze the photo", attachments=["photo.png"])
     assert request.attachments == ["photo.png"]
     assert server.ChatRequest(message="plain text").attachments == []
+
+def test_composer_uses_structured_images_for_file_picker_and_clipboard():
+    html = (Path(__file__).resolve().parents[1] / "mai/app/static/index.html").read_text(encoding="utf-8")
+    import re
+    assert "required" not in re.search(r'<textarea id="msg-input"[^>]+>', html).group()
+    assert "multiple" in re.search(r'<input id="file-input"[^>]+>', html).group()
+    assert "enqueueImages(images)" in html
+    assert "enqueueImages(files)" in html
+    assert "item.getAsFile()" in html
+    assert "navigator.clipboard.read()" in html
+    assert "openImagePreview(item.url,item.file.name)" in html
+    assert "openImagePreview(url, filename)" in html
+    assert "attachments=references.map(item=>item.filename)" in html
+    assert "if(!message)message=" in html
+    assert "pendingUploadedImages" not in html

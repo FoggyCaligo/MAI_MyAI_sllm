@@ -21,7 +21,7 @@ from ..agent.tool_results import ToolResultStore, register_tool_result_tools
 from ..agent.verification import FinalGroundingVerifier
 from ..llm.models import ModelConfig, model_generation_limit
 from ..llm.llamacpp import LlamaCppAdapter
-from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models
+from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models, openrouter_supports_vision
 from ..llm.llamacpp_router import SingleResidentRouter
 from ..memory.admission import (
     should_skip_recall_without_new_facts,
@@ -447,10 +447,16 @@ class MAIRuntime:
             registered = await self.list_models(refresh_cloud=False)
         if selected_model not in registered:
             raise ValueError(f"Requested model is not registered: {selected_model}")
+        supports_vision = False
+        if attachments:
+            if selected_model.startswith("openrouter:"):
+                supports_vision = await openrouter_supports_vision(selected_model)
+            else:
+                supports_vision = self.model_supports_projector_vision(selected_model)
         model_prompt, inline_images = await prepare_main_image_input(
             prompt=prompt, attachments=attachments, principal=principal,
             upload_root=self.upload_root, model=selected_model,
-            supports_vision=(self.model_supports_projector_vision(selected_model) if attachments else False),
+            supports_vision=supports_vision,
         )
         adapter = self._adapter_for(selected_model)
         # Verifier follows the UI selection; fact extraction has its own setting.

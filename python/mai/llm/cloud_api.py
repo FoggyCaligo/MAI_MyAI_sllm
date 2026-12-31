@@ -31,6 +31,7 @@ _OPENROUTER_CATALOG_TTL = 300.0
 _OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models"
 _openrouter_catalog_key: str | None = None
 _openrouter_catalog_ids: tuple[str, ...] = ()
+_openrouter_catalog_vision_ids: frozenset[str] = frozenset()
 _openrouter_catalog_expires = 0.0
 _openrouter_catalog_lock = asyncio.Lock()
 
@@ -40,11 +41,11 @@ def _configured_ids(provider: str) -> tuple[str, ...]:
     return tuple(model.strip() for model in value.split(",") if model.strip())
 
 
-async def refresh_configured_models() -> tuple[str, ...]:
+async def refresh_configured_models(*, inspect_capabilities: bool = False) -> tuple[str, ...]:
     """명시적으로 *를 허용한 OpenRouter 계정의 현재 채팅 모델 목록을 갱신한다."""
-    global _openrouter_catalog_key, _openrouter_catalog_ids, _openrouter_catalog_expires
+    global _openrouter_catalog_key, _openrouter_catalog_ids, _openrouter_catalog_expires, _openrouter_catalog_vision_ids
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if not key or "*" not in _configured_ids("openrouter"):
+    if not key or ("*" not in _configured_ids("openrouter") and not inspect_capabilities):
         return configured_models()
     async with _openrouter_catalog_lock:
         if _openrouter_catalog_key == key and time.monotonic() < _openrouter_catalog_expires:
@@ -65,14 +66,25 @@ async def refresh_configured_models() -> tuple[str, ...]:
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             raise ModelProtocolError("OpenRouter model catalog is missing data")
         ids: list[str] = []
+        vision_ids: set[str] = set()
         for entry in payload["data"]:
             if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
                 raise ModelProtocolError("OpenRouter model catalog entry is missing id")
             ids.append(entry["id"])
+            architecture = entry.get("architecture")
+            if isinstance(architecture, dict) and isinstance(architecture.get("input_modalities"), list) and "image" in architecture["input_modalities"]:
+                vision_ids.add(entry["id"])
         _openrouter_catalog_key = key
         _openrouter_catalog_ids = tuple(dict.fromkeys(ids))
+        _openrouter_catalog_vision_ids = frozenset(vision_ids)
         _openrouter_catalog_expires = time.monotonic() + _OPENROUTER_CATALOG_TTL
     return configured_models()
+
+
+async def openrouter_supports_vision(model: str) -> bool:
+    """Use the allowed selected model's published image input capability."""
+    await refresh_configured_models(inspect_capabilities=True)
+    return model in configured_models() and model.removeprefix("openrouter:") in _openrouter_catalog_vision_ids
 
 
 def configured_models() -> tuple[str, ...]:
@@ -142,6 +154,8 @@ class CloudAPIAdapter:
             payload = self._openai_payload(request)
             headers = {"Authorization": f"Bearer {secret}"}
         tier = os.getenv("OPENROUTER_SERVICE_TIER", "default").strip().lower() if self.provider == "openrouter" else "default"
+        if self.provider == "openrouter" and request.purpose == "memory":
+            tier = os.getenv("MAI_MEMORY_SERVICE_TIER", tier).strip().lower()
         if tier not in {"default", "flex", "priority"}:
             raise ValueError("Invalid OPENROUTER_SERVICE_TIER")
         fallback = os.getenv("OPENROUTER_FLEX_FALLBACK", "true").lower() == "true"
