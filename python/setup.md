@@ -61,7 +61,7 @@ git clone https://github.com/FoggyCaligo/MAI_MEMORY.git MAI_MEMORY
 
 Lite 모드는 클라우드 LLM 설정이 필수이며 일반 모드에서는 선택 사항이다.
 
-로컬 GGUF 모델만 사용한다면 외부 API 토큰이 필요하지 않다. OpenAI, Claude(Anthropic), OpenRouter API를 사용하거나 Hugging Face에서 접근 제한 데이터셋(GAIA 등)을 다운로드하려면 **프로젝트 루트의 `.env`에 각 서비스의 토큰을 직접 설정**한다. `./mai.sh setup`으로 만들어진 기존 `.env`에 필요한 항목만 추가하면 된다.
+로컬 GGUF 모델만 사용한다면 외부 API 토큰이 필요하지 않다. OpenAI, Claude(Anthropic), OpenRouter, Vercel AI Gateway, Requesty API를 사용하거나 Hugging Face에서 접근 제한 데이터셋(GAIA 등)을 다운로드하려면 **프로젝트 루트의 `.env`에 각 서비스의 토큰을 직접 설정**한다. `./mai.sh setup`으로 만들어진 기존 `.env`에 필요한 항목만 추가하면 된다.
 
 ```dotenv
 # OpenAI API (유료 사용량이 발생할 수 있음)
@@ -76,6 +76,14 @@ MAI_ANTHROPIC_MODELS=claude-sonnet-4-5
 OPENROUTER_API_KEY=YOUR_OPENROUTER_API_KEY
 MAI_OPENROUTER_MODELS=*
 
+# Vercel AI Gateway
+AI_GATEWAY_API_KEY=YOUR_VERCEL_AI_GATEWAY_API_KEY
+MAI_VERCEL_MODELS=*
+
+# Requesty
+REQUESTY_API_KEY=YOUR_REQUESTY_API_KEY
+MAI_REQUESTY_MODELS=*
+
 # Hugging Face: GAIA 등 접근 제한 데이터 다운로드용 읽기 토큰
 HF_TOKEN=YOUR_HUGGING_FACE_READ_TOKEN
 
@@ -89,7 +97,7 @@ Hugging Face에서는 [Access Tokens](https://huggingface.co/settings/tokens)에
 
 **보안:** 실토큰을 `settings.yaml`, `.env.example`, 소스코드, 로그, Git 커밋에 저장하지 않는다. `.env`는 Git 추적에서 제외한다. 설정 우선순위는 **프로세스 환경변수 → `.env` → `settings.yaml`의 비밀값이 아닌 기본설정**이다. `.env` 변경 후에는 MAI 서버를 재시작한다.
 
-세부 사항: [외부 모델 Provider](docs/cloud-model-providers.md), [GAIA 설치](benchmark/GAIA%20Benchmark/docs/README.md).
+세부 사항: [외부 모델 공급자](docs/cloud-model-providers.md), [Vercel AI Gateway 및 Requesty 연결 절차](docs/cloud-model-providers.md#vercel-ai-gateway-및-requesty-연결), [GAIA 설치](benchmark/GAIA%20Benchmark/docs/README.md).
 
 ## 3. 모델 추가 다운로드 (일반 모드 전용)
 기본 다운로드 모델 출처: https://huggingface.co/ornith-ai/Ornith-1.5-9B-GGUF/tree/main (Gemma 4 선택적 다운로드: https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/tree/main)
@@ -152,7 +160,7 @@ move_gguf "portable/portable-models/gguf/LFM2.5-2.6B-Q4_K_M.gguf" "portable/port
 PowerShell: `.\mai.ps1 setup -Lite`, `.\mai.ps1 check -Lite`, `.\mai.ps1 start -Lite`.
 Lite 설치는 llama.cpp와 기본 GGUF 다운로드, Linux GPU 필수 점검을 생략한다.
 Python/uv/의존성/Chromium은 준비한다. `start.sh --lite`는 로컬 모델 검사와
-서버 시작을 건너뛴다. OpenRouter를 사용한다면 API 키와 `MAI_OPENROUTER_MODELS`를 .env에 지정한다 (`*`는 채팅용 전체 모델 카탈로그). `check --lite`는 Python과 설정 파일 존재만 확인하며 실제 API 인증·모델 목록·추론은 시작 후 검증한다. CMD에서도 `mai.cmd setup -Lite`, `mai.cmd check -Lite`, `mai.cmd start -Lite`를 사용할 수 있다.
+서버 시작을 건너뛴다. 사용할 공급자의 API 키와 모델 허용 목록을 `.env`에 지정한다 (OpenRouter·Vercel·Requesty의 `*`는 채팅용 전체 모델 카탈로그). [공급자 연결 안내](docs/cloud-model-providers.md)를 참고한다. `check --lite`는 Python과 설정 파일 존재만 확인하며 실제 API 인증·모델 목록·추론은 시작 후 검증한다. CMD에서도 `mai.cmd setup -Lite`, `mai.cmd check -Lite`, `mai.cmd start -Lite`를 사용할 수 있다.
 여러 모델을 허용했다면 유효한 클라우드 `MAIN_MODEL` 또는 이전 클라우드 선택이 없을 때
 `settings.yaml`의 `MAI_LITE_MODEL: "openrouter:provider/model"`을 허용 목록에 있는 실제 모델 ID로 설정한다. 명시하지 않고 기본 모델을 결정할 수 없으면 시작이 실패한다.
 저사양 PC는 `VOICE_STT_PROVIDER: web_speech`를 권장하나 브라우저 지원을 확인한다. 목소리를 등록하고 끼어들기를 사용하면 작업·TTS 중 로컬 화자 확인과 Whisper가 실행되며, 브라우저 인식 시작 실패 시에도 로컬 STT로 전환할 수 있다. Lite는 LLM 실행 모드이지 로컬 음성 기능 전체를 끄는 모드가 아니다. 자세한 내용은 [음성 입력](docs/voice-stt.md)을 참고한다.
@@ -175,7 +183,7 @@ Tailscale, 기억·도구·Verifier는 기존 방식대로 사용할 수 있다.
 ## 6. 고급설정
 ### 1. 설정파일
 - `settings.yaml` : 모델 최적화용 옵션 설정
-- `.env` : 계정 ID·비밀번호, OpenAI/Anthropic/OpenRouter API 키 및 Hugging Face의 `HF_TOKEN` 등 인증정보
+- `.env` : 계정 ID·비밀번호, OpenAI/Anthropic/OpenRouter/Vercel/Requesty API 키 및 Hugging Face의 `HF_TOKEN` 등 인증정보
 - 우선순위 :  **프로세스 환경변수 → `.env` → `settings.yaml`**
 
 | 설정 | 기능 |
