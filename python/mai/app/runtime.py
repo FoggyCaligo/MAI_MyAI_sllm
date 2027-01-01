@@ -21,7 +21,7 @@ from ..agent.tool_results import ToolResultStore, register_tool_result_tools
 from ..agent.verification import FinalGroundingVerifier
 from ..llm.models import ModelConfig, model_generation_limit
 from ..llm.llamacpp import LlamaCppAdapter
-from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models, openrouter_supports_vision
+from ..llm.cloud_api import CloudAPIAdapter, PROVIDER_ENDPOINTS, configured_models, refresh_configured_models, gateway_supports_vision
 from ..llm.llamacpp_router import SingleResidentRouter
 from ..memory.admission import (
     should_skip_recall_without_new_facts,
@@ -261,8 +261,8 @@ class MAIRuntime:
             return selected_model
         model = self.memory_model
         if ":" in model:
-            if model.startswith("openrouter:") and model not in configured_models():
-                await refresh_configured_models()
+            if model.partition(":")[0] in {"openrouter", "vercel", "requesty"} and model not in configured_models():
+                await refresh_configured_models(provider=model.partition(":")[0])
             available = configured_models()
         elif self.llm_backend == "lite":
             raise ValueError("MAI_MEMORY_MODEL must be a cloud model in lite mode")
@@ -342,8 +342,8 @@ class MAIRuntime:
         and background memory inference; the router lock protects each
         individual model transaction.
         """
-        if model.startswith("openrouter:"):
-            await refresh_configured_models()
+        if model.partition(":")[0] in {"openrouter", "vercel", "requesty"}:
+            await refresh_configured_models(provider=model.partition(":")[0])
         if model in configured_models():
             self._selected_model_store.write(model)
             self.selected_model = model
@@ -442,8 +442,8 @@ class MAIRuntime:
         ) if model is None else model.strip()
         provider, separator, _ = selected_model.partition(":")
         if separator and provider in PROVIDER_ENDPOINTS:
-            if selected_model.startswith("openrouter:"):
-                await refresh_configured_models()
+            if selected_model.partition(":")[0] in {"openrouter", "vercel", "requesty"}:
+                await refresh_configured_models(provider=selected_model.partition(":")[0])
             registered = configured_models()
         else:
             registered = await self.list_models(refresh_cloud=False)
@@ -451,8 +451,8 @@ class MAIRuntime:
             raise ValueError(f"Requested model is not registered: {selected_model}")
         supports_vision = False
         if attachments:
-            if selected_model.startswith("openrouter:"):
-                supports_vision = await openrouter_supports_vision(selected_model)
+            if selected_model.partition(":")[0] in {"openrouter", "vercel", "requesty"}:
+                supports_vision = await gateway_supports_vision(selected_model)
             else:
                 supports_vision = self.model_supports_projector_vision(selected_model)
         model_prompt, inline_images = await prepare_main_image_input(

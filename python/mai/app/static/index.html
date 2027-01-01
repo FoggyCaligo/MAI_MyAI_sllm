@@ -27,7 +27,7 @@
     #login-error { min-height:18px; margin-top:10px; color:var(--danger); font-size:12px; }
 
     header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 10px; padding:10px 18px; border-bottom:1px solid var(--border); background:var(--bg); flex-shrink:0; min-width:0; }
-    .header-top { display:flex; flex:1 1 280px; align-items:center; gap:10px; min-width:min(100%, 280px); }
+    .header-top { display:flex; flex:1 1 0; align-items:center; gap:10px; min-width:0; }
     .header-selects { flex:1; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; min-width:0; }
     .brand { min-width:0; } .logo { color:var(--accent); font-size:18px; font-weight:700; letter-spacing:.5px; }
     .subtitle { color:var(--text-dim); font-size:11px; margin-top:2px; }
@@ -158,6 +158,23 @@
       #upload-status:empty { min-height:0; margin-bottom:0; }
       .content-wrap, .msg-row.mai .content-wrap { max-width:88%; }
     }
+
+    .native-menu-select, #header-menu-panel[hidden], #menu-custom-select[hidden], #menu-option-search[hidden] { display:none!important; }
+    .header-menu { position:relative; flex:0 0 auto; }
+    #header-menu-toggle { display:grid; place-items:center; width:34px; height:34px; border:1px solid var(--border); border-radius:9px; background:var(--surface); color:var(--text); cursor:pointer; }
+    #header-menu-toggle:hover, #header-menu-toggle[aria-expanded="true"] { border-color:var(--accent); }
+    #header-menu-panel { position:absolute; right:0; top:calc(100% + 9px); z-index:110; width:min(340px,calc(100vw - 24px)); max-height:min(65vh,480px); overflow:auto; padding:8px; background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 12px 32px #0007; }
+    .menu-section { width:100%; display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; padding:10px; border:0; border-radius:8px; background:none; color:var(--text); cursor:pointer; text-align:left; font-size:13px; }
+    .menu-section small { color:var(--text-dim); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; text-align:right; }
+    .menu-section:hover, .menu-section[aria-expanded="true"] { background:var(--bg); }
+    #menu-custom-select { border-top:1px solid var(--border); padding:8px 4px 4px; }
+    #menu-option-search { box-sizing:border-box; width:100%; padding:8px; margin-bottom:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); border-radius:7px; }
+    #menu-options { display:grid; gap:3px; max-height:min(38vh,270px); overflow:auto; }
+    .menu-option { border:1px solid transparent; border-radius:7px; padding:9px; text-align:left; overflow-wrap:anywhere; background:none; color:var(--text); cursor:pointer; }
+    .menu-option[aria-selected="true"] { border-color:var(--accent); color:var(--accent); }
+    .menu-option:hover, .menu-option:focus-visible { background:var(--bg); }
+    .menu-option:disabled { opacity:.45; cursor:not-allowed; }
+    .menu-empty { padding:9px; color:var(--text-dim); font-size:12px; }
   </style>
 </head>
 <body>
@@ -175,7 +192,7 @@
   <header>
     <div class="header-top">
       <div class="brand"><div class="logo">MAI</div><div class="subtitle">local personal agent</div></div>
-      <div class="header-selects">
+      <div class="header-selects native-menu-select" hidden>
         <select id="model-select" aria-label="Model" title="Model"><option value="">Loading models…</option></select>
         <select id="tts-voice-select" aria-label="Voice" title="Voice"><option value="">Default</option></select>
       </div>
@@ -185,6 +202,20 @@
       <label class="verify-switch" title="Verify answers"><input type="checkbox" id="verify-toggle" aria-label="Verify answers" /><svg class="mai-action-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></label>
       <button id="remote-btn" type="button" hidden aria-expanded="false" aria-controls="remote-panel" data-mai-icon="monitor" data-mai-label="Remote connection"></button>
       <button id="logout-btn" type="button" data-mai-icon="log-out" data-mai-label="Sign out"></button>
+      <div class="header-menu" id="header-menu">
+        <button id="header-menu-toggle" type="button" aria-label="Settings menu" aria-expanded="false" aria-controls="header-menu-panel">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div id="header-menu-panel" hidden>
+          <button type="button" class="menu-section" data-menu-section="provider" aria-expanded="false"><span>&#51228;&#44277;&#51088; &#49440;&#53469;</span><small id="menu-provider-current"></small><span aria-hidden="true">&#8250;</span></button>
+          <button type="button" class="menu-section" data-menu-section="model" aria-expanded="false"><span>&#47784;&#45944;&#49440;&#53469;</span><small id="menu-model-current"></small><span aria-hidden="true">&#8250;</span></button>
+          <button type="button" class="menu-section" data-menu-section="voice" aria-expanded="false"><span>&#51020;&#49457;&#49440;&#53469;</span><small id="menu-voice-current"></small><span aria-hidden="true">&#8250;</span></button>
+          <div id="menu-custom-select" hidden>
+            <input id="menu-option-search" type="search" aria-label="Search options" placeholder="Search" autocomplete="off" hidden>
+            <div id="menu-options" role="listbox" aria-label="Options"></div>
+          </div>
+        </div>
+      </div>
     </div>
   </header>
   <section id="remote-panel" hidden role="dialog" aria-label="Remote connection">
@@ -688,7 +719,6 @@
     refreshModelDiagnostics();
   }
   $model.addEventListener('change',async()=>{
-    if(modelBackend!=='llamacpp'){loadedModel=$model.value;return;}
     const requested=$model.value, previous=loadedModel;
     if(activeChat){$model.value=previous;$uploadStatus.classList.add('failed');$uploadStatus.textContent='Finish the current chat before switching models.';return;}
     if(switchingModel||requested===previous)return;
@@ -1020,6 +1050,7 @@
 
 </script>
 <script src="/static/voice-input.js"></script>
+<script src="/static/header-menu.js"></script>
 </body>
 </html>
 

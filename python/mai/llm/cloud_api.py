@@ -23,6 +23,8 @@ PROVIDER_ENDPOINTS = {
     "openai": ("https://api.openai.com/v1/chat/completions", "OPENAI_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY"),
     "anthropic": ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY"),
+    "vercel": ("https://ai-gateway.vercel.sh/v1/chat/completions", "AI_GATEWAY_API_KEY"),
+    "requesty": ("https://router.requesty.ai/v1/chat/completions", "REQUESTY_API_KEY"),
 }
 
 
@@ -36,12 +38,72 @@ _openrouter_catalog_expires = 0.0
 _openrouter_catalog_lock = asyncio.Lock()
 
 
+_GATEWAY_CATALOGS = {
+    "vercel": "https://ai-gateway.vercel.sh/v1/models",
+    "requesty": "https://router.requesty.ai/v1/models/chat",
+}
+_gateway_catalog: dict[str, tuple[str, float, tuple[str, ...], frozenset[str]]] = {}
+_gateway_locks = {provider: asyncio.Lock() for provider in _GATEWAY_CATALOGS}
+
+
+def _standard_model(model: str) -> bool:
+    return not model.lower().endswith((":flex", ":batch"))
+
+
+async def _refresh_gateway(provider: str, inspect_capabilities: bool = False) -> None:
+    key = os.getenv(PROVIDER_ENDPOINTS[provider][1], "").strip()
+    if not key or ("*" not in _configured_ids(provider) and not inspect_capabilities):
+        return
+    async with _gateway_locks[provider]:
+        cached = _gateway_catalog.get(provider)
+        if cached and cached[0] == key and cached[1] > time.monotonic():
+            return
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(_GATEWAY_CATALOGS[provider],
+                                            headers={"Authorization": f"Bearer {key}"})
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            raise ModelRequestError(f"{provider} model catalog HTTP {exc.response.status_code}") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ModelRequestError(f"{provider} model catalog request failed: {type(exc).__name__}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ModelProtocolError(f"{provider} model catalog is missing data")
+        ids, vision = [], set()
+        for entry in payload["data"]:
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+                raise ModelProtocolError(f"{provider} model catalog entry is missing id")
+            if provider == "vercel" and entry.get("type") != "language":
+                continue
+            name = entry["id"]
+            if not _standard_model(name):
+                continue
+            ids.append(name)
+            if (provider == "requesty" and entry.get("supports_vision_inline") is True
+                or provider == "vercel" and "vision" in (entry.get("tags") or [])):
+                vision.add(name)
+        _gateway_catalog[provider] = (key, time.monotonic() + _OPENROUTER_CATALOG_TTL,
+                                      tuple(dict.fromkeys(ids)), frozenset(vision))
+
+
+async def gateway_supports_vision(model: str) -> bool:
+    provider, _, name = model.partition(":")
+    if provider == "openrouter":
+        return await openrouter_supports_vision(model)
+    if provider not in _GATEWAY_CATALOGS:
+        return False
+    await _refresh_gateway(provider, inspect_capabilities=True)
+    cached = _gateway_catalog.get(provider)
+    return bool(cached and model in configured_models() and name in cached[3])
+
+
 def _configured_ids(provider: str) -> tuple[str, ...]:
     value = os.environ.get(f"MAI_{provider.upper()}_MODELS", "")
     return tuple(model.strip() for model in value.split(",") if model.strip())
 
 
-async def refresh_configured_models(*, inspect_capabilities: bool = False) -> tuple[str, ...]:
+async def _refresh_openrouter(*, inspect_capabilities: bool = False) -> tuple[str, ...]:
     """명시적으로 *를 허용한 OpenRouter 계정의 현재 채팅 모델 목록을 갱신한다."""
     global _openrouter_catalog_key, _openrouter_catalog_ids, _openrouter_catalog_expires, _openrouter_catalog_vision_ids
     key = os.environ.get("OPENROUTER_API_KEY", "").strip()
@@ -83,8 +145,20 @@ async def refresh_configured_models(*, inspect_capabilities: bool = False) -> tu
 
 async def openrouter_supports_vision(model: str) -> bool:
     """Use the allowed selected model's published image input capability."""
-    await refresh_configured_models(inspect_capabilities=True)
+    await _refresh_openrouter(inspect_capabilities=True)
     return model in configured_models() and model.removeprefix("openrouter:") in _openrouter_catalog_vision_ids
+
+
+async def refresh_configured_models(*, inspect_capabilities: bool = False,
+                                    provider: str | None = None) -> tuple[str, ...]:
+    tasks = []
+    if provider in (None, "openrouter"):
+        tasks.append(_refresh_openrouter(inspect_capabilities=inspect_capabilities))
+    for name in _GATEWAY_CATALOGS:
+        if provider in (None, name):
+            tasks.append(_refresh_gateway(name, inspect_capabilities=inspect_capabilities))
+    await asyncio.gather(*tasks)
+    return configured_models()
 
 
 def configured_models() -> tuple[str, ...]:
@@ -98,7 +172,11 @@ def configured_models() -> tuple[str, ...]:
             if provider == "openrouter" and model == "*":
                 if _openrouter_catalog_key == key:
                     models.extend(f"{provider}:{name}" for name in _openrouter_catalog_ids)
-            else:
+            elif provider in _GATEWAY_CATALOGS and model == "*":
+                cached = _gateway_catalog.get(provider)
+                if cached and cached[0] == key:
+                    models.extend(f"{provider}:{name}" for name in cached[2])
+            elif provider not in _GATEWAY_CATALOGS or _standard_model(model):
                 models.append(f"{provider}:{model}")
     return tuple(dict.fromkeys(models))
 
@@ -134,6 +212,8 @@ class CloudAPIAdapter:
     def __init__(self, provider: str, config: ModelConfig) -> None:
         if provider not in PROVIDER_ENDPOINTS:
             raise ValueError(f"Unsupported cloud provider: {provider}")
+        if provider in _GATEWAY_CATALOGS and not _standard_model(config.model):
+            raise ValueError("Flex and batch gateway models are not enabled")
         self.provider = provider
         self.config = config
 
@@ -211,7 +291,7 @@ class CloudAPIAdapter:
             "messages": _openai_messages(
                 request.messages,
                 provider_state_source={"provider": self.provider, "model": self.config.model}
-                if self.provider == "openrouter" else None,
+                if self.provider in {"openrouter", "vercel", "requesty"} else None,
             ),
             "stream": False,
         }
@@ -334,18 +414,18 @@ class CloudAPIAdapter:
             if not isinstance(args, dict):
                 raise ModelProtocolError("Cloud tool arguments must be an object")
             calls.append(NativeToolCall(name=fn["name"], arguments=args))
-            if self.provider == "openrouter":
+            if self.provider in {"openrouter", "vercel", "requesty"}:
                 call_id = raw.get("id")
                 if not isinstance(call_id, str) or not call_id.strip():
-                    raise ModelProtocolError("OpenRouter tool call is missing its ID")
+                    raise ModelProtocolError(f"{self.provider} tool call is missing its ID")
                 if call_id in provider_call_ids:
-                    raise ModelProtocolError("duplicate OpenRouter tool call ID")
+                    raise ModelProtocolError(f"duplicate {self.provider} tool call ID")
                 provider_call_ids.append(call_id)
         if request.response_format is not None and not content.strip():
             raise ModelProtocolError("Cloud structured response is empty")
         normalized: dict[str, Any] = {"role": "assistant", "content": content}
         thinking = ""
-        if self.provider == "openrouter":
+        if self.provider in {"openrouter", "vercel", "requesty"}:
             normalized["_provider_state_source"] = {"provider": self.provider, "model": self.config.model}
             state = reasoning_state_from_wire(msg)
             if state:
@@ -354,7 +434,7 @@ class CloudAPIAdapter:
             raw_thinking = msg.get("reasoning")
             if raw_thinking is not None:
                 if not isinstance(raw_thinking, str):
-                    raise ModelProtocolError("OpenRouter reasoning must be text")
+                    raise ModelProtocolError(f"{self.provider} reasoning must be text")
                 thinking = raw_thinking
             else:
                 text_parts = []
@@ -373,7 +453,7 @@ class CloudAPIAdapter:
             normalized["tool_calls"] = [
                 {"type": "function", "function": {"name": c.name, "arguments": c.arguments}} for c in calls
             ]
-            if self.provider == "openrouter":
+            if self.provider in {"openrouter", "vercel", "requesty"}:
                 for call, call_id in zip(normalized["tool_calls"], provider_call_ids, strict=True):
                     call["id"] = call_id
         return ModelTurn(content=content, thinking=thinking, tool_calls=tuple(calls), assistant_message=normalized)

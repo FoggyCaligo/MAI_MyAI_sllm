@@ -11,6 +11,13 @@ ANTHROPIC_API_KEY=YOUR_ANTHROPIC_SECRET
 MAI_ANTHROPIC_MODELS=claude-sonnet-4-5
 OPENROUTER_API_KEY=YOUR_OPENROUTER_SECRET
 MAI_OPENROUTER_MODELS=*
+AI_GATEWAY_API_KEY=YOUR_VERCEL_SECRET
+MAI_VERCEL_MODELS=*
+REQUESTY_API_KEY=YOUR_REQUESTY_SECRET
+MAI_REQUESTY_MODELS=*
+OPENROUTER_SERVICE_TIER=default
+OPENROUTER_FLEX_FALLBACK=false
+MAI_MEMORY_SERVICE_TIER=default
 CLOUD_MAX_OUTPUT_TOKENS=8192
 ```
 
@@ -63,3 +70,13 @@ OpenRouter와 로컬 llama.cpp는 공급자별 추론 응답을 내부의 단일
 상태는 현재 작업의 도구 라운드 사이에만 보존한다. 완료·실패 시 반환되는
 메시지, 별도 답변 검증 요청 및 새 작업의 과거 대화에서는 추론 상태와 출처를
 제거한다. 작업 종료 시 실시간 thinking 미리보기를 비우되 감사 로그는 유지한다.
+
+
+## Vercel AI Gateway, Requesty
+
+- Vercel: https://ai-gateway.vercel.sh/v1/chat/completions ; model IDs are prefixed with vercel: inside MAI.
+- Requesty: https://router.requesty.ai/v1/chat/completions ; model IDs are prefixed with requesty: inside MAI.
+- Both support explicit lists or wildcard chat model discovery (five-minute cache, authenticated). API keys are required. Flex/batch model suffixes are excluded; no automatic cross-gateway fallback.
+- The header menu groups the configured models by provider. Selecting a provider filters the custom model picker; selecting a model actually switches and persists it. The voice picker uses the existing TTS selection.
+- New gateway requests do not inherit the OpenRouter-only DeepSeek hosting/ZDR allowlist. Do not send sensitive data through another gateway until its separate data handling policy and inference host have been verified.
+- OpenRouter and its memory extraction now use default service tier in the example environment. Flex fallback is switched off by default.
