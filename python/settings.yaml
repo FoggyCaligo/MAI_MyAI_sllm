@@ -74,7 +74,7 @@ REMOTE_HOSTING_PROVIDER: tailscale
 OPENROUTER_PRIVATE_PROVIDER_ALLOWLIST: '{"deepseek":["deepinfra"]}'
 
 # Lite 모드 기본 클라우드 모델
-MAI_LITE_MODEL: "openrouter:openai/gpt-6-luna"
+MAI_LITE_MODEL: "openrouter:deepseek/deepseek-v4.1-flash-1214"
 
 # 사실 추출 전용 모델. same_as_main이면 현재 대화 모델을 사용한다.
 MAI_MEMORY_MODEL: "same_as_main"

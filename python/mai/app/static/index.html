@@ -13,7 +13,7 @@
     }
     html, body { height:100%; background:var(--bg); color:var(--text); font-family:var(--font); }
     button, input, select, textarea { font:inherit; }
-    #app { display:none; flex-direction:column; height:100dvh; max-width:860px; margin:0 auto; }
+    #app { display:none; position:fixed; top:var(--mai-viewport-top,0px); left:0; right:0; flex-direction:column; height:var(--mai-viewport-height,100dvh); max-width:860px; margin:0 auto; }
     #login-screen { min-height:100dvh; display:grid; place-items:center; padding:20px; }
     .login-card { width:min(380px,100%); background:var(--surface); border:1px solid var(--border); border-radius:16px; padding:24px; }
     .login-logo { color:var(--accent); font-size:28px; font-weight:700; margin-bottom:6px; }
@@ -424,13 +424,14 @@
   $messages.addEventListener('scroll',()=>{stickToBottom=isNearBottom();},{passive:true});
   let chatScrollFrame=null;
   let answerStartLocked=false;
+  let answerStartAnchor=null;
   function cancelChatScroll(){
     if(chatScrollFrame!==null)cancelAnimationFrame(chatScrollFrame);
     chatScrollFrame=null;
   }
   function scrollToBottom(behavior='smooth',force=false){
     if(!force&&(answerStartLocked||!stickToBottom))return;
-    if(force){answerStartLocked=false;stickToBottom=true;}
+    if(force){answerStartLocked=false;answerStartAnchor=null;stickToBottom=true;}
     cancelChatScroll();
     chatScrollFrame=requestAnimationFrame(()=>{
       chatScrollFrame=null;
@@ -440,8 +441,9 @@
   function messageViewportTop(){
     return $messages.getBoundingClientRect().top+$messages.clientTop;
   }
-  function scrollToMessageOffset(element,offset){
+  function scrollToMessageOffset(element,offset,keepAnswerAnchor=false){
     if(!element?.isConnected)return;
+    if(!keepAnswerAnchor)answerStartAnchor=null;
     cancelChatScroll();
     stickToBottom=false;
     const top=$messages.scrollTop+element.getBoundingClientRect().top-messageViewportTop()-offset;
@@ -451,7 +453,8 @@
     const padding=parseFloat(getComputedStyle($messages).paddingTop)||0;
     if(!rendered?.bubble?.isConnected)return;
     answerStartLocked=true;
-    scrollToMessageOffset(rendered.bubble,padding);
+    answerStartAnchor=rendered.bubble;
+    scrollToMessageOffset(rendered.bubble,padding,true);
   }
   function captureChatScroll(){
     const rows=Array.from($messages.querySelectorAll('.msg-row'));
@@ -471,7 +474,7 @@
   }
   function restoreHistoryScroll(previous,rendered){
     const latest=rendered.at(-1);
-    if(!latest){answerStartLocked=false;cancelChatScroll();return;}
+    if(!latest){answerStartLocked=false;answerStartAnchor=null;cancelChatScroll();return;}
     const newMessage=rendered.length>previous.count||previous.pending;
     if(newMessage){
       if(latest.role==='mai')scrollToAnswerStart(latest);
@@ -482,6 +485,57 @@
       scrollToMessageOffset(rendered[previous.index].row,previous.offset);
     }
   }
+  // VisualViewport reflects the space left by the mobile keyboard even on
+  // browsers where the layout viewport (and therefore 100dvh) stays unchanged.
+  // Position the flex app in that visible region; header and composer heights
+  // are then accounted for by the actual messages element, not guessed offsets.
+  function installChatViewport(){
+    const viewport=window.visualViewport;
+    const root=document.documentElement;
+    let viewportFrame=null;
+    function update(){
+      viewportFrame=null;
+      if(viewport && Math.abs(viewport.scale-1)<0.001){
+        root.style.setProperty('--mai-viewport-height',viewport.height+'px');
+        root.style.setProperty('--mai-viewport-top',viewport.offsetTop+'px');
+      }else{
+        root.style.removeProperty('--mai-viewport-height');
+        root.style.removeProperty('--mai-viewport-top');
+      }
+      if(answerStartLocked && answerStartAnchor?.isConnected && $messages.clientHeight>0){
+        const padding=parseFloat(getComputedStyle($messages).paddingTop)||0;
+        scrollToMessageOffset(answerStartAnchor,padding,true);
+      }else if(!answerStartLocked && stickToBottom && $messages.clientHeight>0){
+        scrollToBottom('instant');
+      }
+    }
+    function schedule(){
+      if(viewportFrame===null)viewportFrame=requestAnimationFrame(update);
+    }
+    // Explicit interaction gives scroll control back to the reader. Keep the
+    // completion lock itself so late progress cannot jump to the bottom.
+    function release(){answerStartAnchor=null;}
+    $messages.addEventListener('wheel',release,{passive:true});
+    $messages.addEventListener('touchmove',release,{passive:true});
+    $messages.addEventListener('pointerdown',event=>{
+      if(event.target===$messages)release();
+    },{passive:true});
+    document.addEventListener('keydown',event=>{
+      if(['PageUp','PageDown','Home','End','ArrowUp','ArrowDown',' '].includes(event.key)
+          && (event.target===$messages || $messages.contains(event.target) || event.target===document.body))release();
+    });
+    viewport?.addEventListener('resize',schedule);
+    viewport?.addEventListener('scroll',schedule);
+    window.addEventListener('resize',schedule);
+    // Header wrapping, attachment previews and composer growth can also alter
+    // the message viewport without triggering a window resize.
+    const observer=new ResizeObserver(schedule);
+    observer.observe($messages);
+    observer.observe($app.querySelector('header'));
+    observer.observe(document.getElementById('input-area'));
+    schedule();
+  }
+  installChatViewport();
   function syncSendButton(){$input.dataset.empty=String(!$input.innerText.trim());const hasMessage=Boolean($input.innerText.trim()) || clipboardImages.length > 0;const stopping=Boolean(activeChat&&!hasMessage);setMaiIconButton($send,stopping?'square':'send',stopping?'Stop':'Send');$send.classList.toggle('stop-mode',stopping);$send.disabled=!activeChat&&!hasMessage;}
   function escapeHtml(value) { return String(value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
   function renderInline(value) {
@@ -654,7 +708,7 @@
       bubble.appendChild(report);
     }
   }
-  function addThinking(){answerStartLocked=false;const pending=addMessage('mai','',[],null,false);pending.bubble.innerHTML='<div class="loader" aria-label="Thinking"><span></span><span></span><span></span></div>';scrollToBottom();return pending;}
+  function addThinking(){answerStartLocked=false;answerStartAnchor=null;const pending=addMessage('mai','',[],null,false);pending.bubble.innerHTML='<div class="loader" aria-label="Thinking"><span></span><span></span><span></span></div>';scrollToBottom();return pending;}
   function markInterrupted(pending){if(!pending||pending.finalized)return;pending.bubble.classList.remove('error');pending.bubble.innerHTML='<div class="interrupted">Interrupted · switched to new message</div>';}
   function renderToolLog(wrap,tools,rounds,model){const diag=document.createElement('div');diag.className='diagnostics';diag.dataset.modelId=String(model||'unknown');diag.dataset.modelRounds=String(rounds);diag.textContent=`${modelDisplayName(model)} · rounds: ${rounds}`;wrap.appendChild(diag);if(!tools.length)return;const details=document.createElement('details');details.className='tool-log';const summary=document.createElement('summary');summary.textContent=`tool log · ${tools.length} call${tools.length===1?'':'s'}`;details.appendChild(summary);const entries=document.createElement('div');entries.className='tool-log-entries';tools.forEach(tool=>{const entry=document.createElement('details');entry.className='tool-entry';entry.name='mai-tool-log-exclusive';const head=document.createElement('summary');head.className='tool-head';const name=document.createElement('span');name.textContent=tool.name;const status=document.createElement('span');status.textContent=tool.ok?'ok':(tool.error_type||'failed');if(!tool.ok)status.className='tool-failed';head.append(name,status);const args=document.createElement('div');args.className='tool-args';args.textContent=JSON.stringify(tool.arguments,null,2);entry.append(head,args);if(tool.result){const result=document.createElement('div');result.className='tool-result';result.textContent=tool.result;entry.appendChild(result);}entries.appendChild(entry);});details.appendChild(entries);wrap.appendChild(details);}
 

@@ -21,6 +21,7 @@ with sync_playwright() as playwright:
         bounds=page.locator("#header-menu-panel").bounding_box()
         assert bounds["x"]>=0 and bounds["x"]+bounds["width"]<=width
         page.locator('[data-menu-section=provider]').click()
+        assert page.locator("#menu-options").get_by_role("option",name="Local (llama.cpp)").is_visible()
         page.get_by_role("option",name="Vercel AI Gateway").click()
         assert page.locator("#model-select").evaluate("(e)=>e.value")=="openrouter:vendor/model"
         assert page.locator("#menu-options .menu-option").count()==1, page.locator("#menu-options").inner_text()

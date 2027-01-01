@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const html = fs.readFileSync(path.join(__dirname, '..', 'mai', 'app', 'static', 'index.html'), 'utf8');
 const start = html.indexOf('  let stickToBottom=true;');
-const end = html.indexOf('  function syncSendButton()', start);
+const end = html.indexOf('  // VisualViewport reflects', start);
 assert.ok(start >= 0 && end > start);
 const source = html.slice(start, end);
 
