@@ -39,6 +39,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+google = ["google-auth-oauthlib>=1.2,<2"]
 dev = [
   "pytest>=8.0",
   "jsonschema>=4.0",

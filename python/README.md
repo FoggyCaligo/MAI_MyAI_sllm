@@ -62,6 +62,8 @@ Lite 모드는 GGUF 목록/파일 검사, llama.cpp 실행 및 로컬 모델 HTT
 
 ## 문서
 
+- [Google Workspace 연동 (Drive, Sheets, Docs, Calendar, Tasks, Gmail)](docs/google-workspace.md)
+
 - [설치·설정·테스트](setup.md)
 - [음성 입력: Web Speech·로컬 Whisper STT·복수 화자 프로필](docs/voice-stt.md)
 - [클라우드 모델 및 Lite 모드](docs/cloud-model-providers.md)

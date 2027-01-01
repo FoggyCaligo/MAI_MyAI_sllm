@@ -41,6 +41,7 @@ from ..tools.browser import BrowserSessionManager, register_browser_tools
 from ..tools.calculator import register_calculator_tools
 from ..calendar import CalendarService
 from ..tools.calendar import register_calendar_tools
+from ..tools.google_workspace import register_google_tools
 from ..tools.external import register_external_information_tools
 from ..tools.local import register_readonly_local_tools
 from ..tools.registry import ToolRegistry
@@ -387,6 +388,7 @@ class MAIRuntime:
             )
             register_routed_pc_tools(registry, workspace=workspace, cwd=str(self.cwd))
             register_calendar_tools(registry, self.calendar, owner=principal.db_id)
+            register_google_tools(registry, Path(__file__).resolve().parents[2], owner=principal.db_id)
             register_restart_tool(registry)
             register_switch_workspace_tool(registry, workspace=workspace)
             registry.add(

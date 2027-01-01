@@ -47,6 +47,9 @@ def test_native_registry_ignores_legacy_mcp_configuration(tmp_path, monkeypatch)
     assert registry.get("restart").activation_requires_invocation
     assert registry.get("calendar_create_event").activation_requires_invocation
     assert registry.has("calendar_list_events")
+    for service in ("drive", "sheets", "docs", "calendar", "tasks", "gmail"):
+        assert registry.has("google_" + service)
+        assert registry.get("google_" + service).activation_requires_invocation
     assert registry.workspace.target == "host"
 
     output = tmp_path / "native-mount-check.txt"
@@ -76,5 +79,6 @@ def test_trial_registry_exposes_calculator_without_owner_tools(tmp_path):
 
     assert registry.has("calculator")
     assert not registry.has("calendar_list_events")
+    assert not any(name.startswith("google_") for name in registry.names())
     assert not registry.has("terminal_run")
     assert not registry.has("restart")
